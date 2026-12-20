@@ -36,6 +36,10 @@ _ASK_RE = re.compile(
     r"^機器人(?:[ \t\u3000]*[:：][ \t\u3000]*|[ \t\u3000]+|\n+)(?P<body>[\s\S]*)$"
 )
 
+# Standalone chat-id lookup. Case is ignored; surrounding space is stripped
+# by the caller. Whitespace may sit between 群組/group and id.
+_GROUP_ID_RE = re.compile(r"(?:群組\s*id|group\s*id)", re.IGNORECASE)
+
 # Whole word only, so "terjemahan ..." is not a command.
 _TRANSLATE_ID_RE = re.compile(
     r"^(?P<head>terjemahkan|terjemahin|terjemah)(?![A-Za-z])"
@@ -387,6 +391,9 @@ def parse_command(text: str, today: Optional[date] = None) -> Optional[Command]:
     if raw in {"說明", "help", "Help", "HELP"}:
         return Command(type=CommandType.HELP)
 
+    if _GROUP_ID_RE.fullmatch(raw):
+        return Command(type=CommandType.GROUP_ID)
+
     cancel_m = _CANCEL_RE.match(raw)
     if cancel_m:
         month, day, start, end = (
@@ -455,8 +462,9 @@ def parse_message(text: str, today: Optional[date] = None) -> MessageParseResult
     - 機器人: the whole message, including following lines, is one question
     - Translate (翻譯 / 翻印尼 / 翻中文): the whole message, including
       following lines, is one translate command
-    - Single line: 查詢 / 說明 / 新增 / 取消
-    - Multi-line: each non-empty line is add or cancel; 查詢/說明/翻譯/機器人 only alone
+    - Single line: 查詢 / 說明 / 群組ID / 新增 / 取消
+    - Multi-line: each non-empty line is add or cancel;
+      查詢/說明/翻譯/機器人/群組ID only alone
     """
     asked = parse_ask_message(text)
     if asked is not None:
@@ -510,12 +518,16 @@ def parse_message(text: str, today: Optional[date] = None) -> MessageParseResult
             CommandType.HELP,
             CommandType.TRANSLATE,
             CommandType.ASK,
+            CommandType.GROUP_ID,
         }:
             errors.append(
                 LineParseResult(
                     line_no=i,
                     raw=line,
-                    error="「查詢／說明／翻譯／terjemahkan／機器人」請單獨送出，不可與多行排班混用",
+                    error=(
+                        "「查詢／說明／翻譯／terjemahkan／機器人／群組ID」"
+                        "請單獨送出，不可與多行排班混用"
+                    ),
                 )
             )
             continue

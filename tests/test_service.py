@@ -426,3 +426,29 @@ def test_multi_line_batch_add(tmp_path: Path):
         today=today,
     )
     assert "共 3 筆" in listed
+
+
+def test_group_id_mixed_into_multiline_is_unprocessed(tmp_path: Path):
+    from app.parser import parse_message
+
+    svc = _svc(tmp_path)
+    today = date(2026, 7, 20)
+    text = "7/21 9-12 Morris\n群組id\n7/22 13-19 Kelly"
+    parsed = parse_message(text, today=today)
+    assert len(parsed.commands) == 2
+    assert len(parsed.line_errors) == 1
+    assert parsed.line_errors[0].raw == "群組id"
+
+    msg = svc.handle_message(
+        parsed,
+        group_id="Cstorage",
+        user_id="U1",
+        display_name="Admin",
+        today=today,
+    )
+    assert msg is not None
+    assert "已新增 2 筆" in msg
+    assert "未處理" in msg
+    assert "群組id" in msg
+    assert "單獨送出" in msg
+    assert "Cstorage" not in msg

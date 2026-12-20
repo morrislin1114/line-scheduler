@@ -15,6 +15,7 @@ class CommandType(str, Enum):
     CANCEL = "cancel"
     TRANSLATE = "translate"
     ASK = "ask"
+    GROUP_ID = "group_id"
 
 
 @dataclass(frozen=True)

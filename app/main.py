@@ -11,6 +11,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 
 from app.assistant import Assistant, ask_reply
 from app.config import get_settings
+from app.formatter import format_group_id_reply
 from app.line_client import LineClient
 from app.models import Command, CommandType
 from app.parser import parse_message
@@ -281,6 +282,26 @@ def _handle_event(event: Dict[str, Any]) -> None:
     parsed = parse_message(text)
     if parsed.ignore:
         logger.info("Ignored non-command text")
+        return
+
+    if (
+        len(parsed.commands) == 1
+        and not parsed.line_errors
+        and parsed.commands[0].type == CommandType.GROUP_ID
+    ):
+        if not reply_token:
+            logger.error("Missing replyToken; cannot reply")
+            return
+        # Use the raw webhook ids. 1:1 storage keys are "user:<userId>",
+        # but this reply must show the original userId.
+        reply = format_group_id_reply(
+            source_type or "",
+            group_id=source.get("groupId") or "",
+            room_id=source.get("roomId") or "",
+            user_id=user_id,
+        )
+        logger.info("Replying group id (%d chars)", len(reply))
+        line.reply_text(reply_token, reply)
         return
 
     if (

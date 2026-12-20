@@ -250,6 +250,82 @@ def test_webhook_multi_line_add(client, monkeypatch):
     assert any("已新增 3 筆" in t for t in replies)
 
 
+def test_webhook_group_id_by_source(client, monkeypatch):
+    c, main_mod = client
+    replies: list[str] = []
+
+    def reject_profile(*args, **kwargs):
+        raise AssertionError("群組ID should not look up a display name")
+
+    monkeypatch.setattr(main_mod.line, "reply_text", lambda token, text: replies.append(text))
+    monkeypatch.setattr(main_mod.line, "get_display_name", reject_profile)
+
+    cases = [
+        (
+            {"type": "group", "groupId": "Cgroup123", "userId": "Uowner"},
+            "  群組ID  ",
+            "群組ID\nCgroup123",
+        ),
+        (
+            {"type": "room", "roomId": "Rroom456", "userId": "Uowner"},
+            "group id",
+            "目前為聊天室\nRroom456",
+        ),
+        (
+            {"type": "user", "userId": "Uuser789"},
+            "GROUPID",
+            "目前為 1對1 聊天（非群組）\nUuser789",
+        ),
+    ]
+    for source, text, expected in cases:
+        replies.clear()
+        payload = {
+            "events": [
+                {
+                    "type": "message",
+                    "replyToken": "tok-gid",
+                    "source": source,
+                    "message": {"type": "text", "text": text},
+                }
+            ]
+        }
+        r = c.post("/webhook", json=payload)
+        assert r.status_code == 200
+        assert replies == [expected]
+        if source["type"] == "user":
+            assert "user:" not in replies[0]
+            assert "user:Uuser789" not in replies[0]
+            assert replies[0].splitlines()[-1] == "Uuser789"
+
+
+def test_webhook_group_id_mixed_into_multiline(client, monkeypatch):
+    c, main_mod = client
+    replies: list[str] = []
+    monkeypatch.setattr(main_mod.line, "reply_text", lambda token, text: replies.append(text))
+    monkeypatch.setattr(main_mod.line, "get_display_name", lambda *a, **k: "Admin")
+
+    payload = {
+        "events": [
+            {
+                "type": "message",
+                "replyToken": "tok-mix",
+                "source": {"type": "group", "groupId": "Cgroup123", "userId": "U1"},
+                "message": {
+                    "type": "text",
+                    "text": "7/21 9-12 Morris\n群組ID\n取消 7/22 9-21 Kelly",
+                },
+            }
+        ]
+    }
+    r = c.post("/webhook", json=payload)
+    assert r.status_code == 200
+    assert len(replies) == 1
+    assert "已新增" in replies[0]
+    assert "未處理" in replies[0]
+    assert "群組ID" in replies[0]
+    assert "Cgroup123" not in replies[0]
+
+
 def test_invalid_signature_rejected(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("LINE_CHANNEL_SECRET", "test_secret")
     monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "test_token")
