@@ -186,6 +186,26 @@ def format_line_errors(errors: Sequence[tuple[int, str, str]]) -> str:
     return "\n".join(lines)
 
 
+def format_group_id_reply(
+    source_type: str,
+    *,
+    group_id: str = "",
+    room_id: str = "",
+    user_id: str = "",
+) -> str:
+    """Reply for 群組ID. The id sits alone on the last line so it is easy to copy.
+
+    1:1 chats must show the raw LINE userId, never the ``user:`` storage prefix.
+    """
+    if source_type == "group":
+        return f"群組ID\n{group_id}"
+    if source_type == "room":
+        return f"目前為聊天室\n{room_id}"
+    if source_type == "user":
+        return f"目前為 1對1 聊天（非群組）\n{user_id}"
+    return "無法辨識聊天類型，無法回覆 ID。"
+
+
 HELP_TEXT = """📋 排班說明
 
 【新增】可多行
@@ -212,6 +232,14 @@ HELP_TEXT = """📋 排班說明
 
 ・時間：24 小時制整點，顯示如 08–13
 ・可重複排班
+
+【群組ID】單獨送出
+群組ID
+group id
+・群組：回覆群組 ID（可直接複製）
+・聊天室：標明目前為聊天室，並回覆聊天室 ID
+・1對1：說明非群組，並回覆用戶 ID
+・也可寫 群組id、groupid；大小寫與前後空白不拘
 
 【翻譯】中文↔印尼文
 翻譯 早安           中文 → 印尼文

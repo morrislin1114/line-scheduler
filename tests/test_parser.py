@@ -223,3 +223,83 @@ def test_multi_line_cancel():
     result = parse_message(text, today=today)
     assert len(result.commands) == 2
     assert all(c.type == CommandType.CANCEL for c in result.commands)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "群組ID",
+        "群組id",
+        "群組Id",
+        "群組iD",
+        "  群組ID  ",
+        "\t群組id\n",
+        "　群組ID　",
+        "groupid",
+        "GROUPID",
+        "GroupId",
+        "group id",
+        "Group ID",
+        "GROUP ID",
+        "  group id  ",
+        "\n Group ID \t",
+        "group   id",
+    ],
+)
+def test_group_id_command_variants(text: str):
+    cmd = parse_command(text)
+    assert cmd is not None
+    assert cmd.type == CommandType.GROUP_ID
+
+
+def test_group_id_alone_message():
+    result = parse_message("  群組id  ")
+    assert not result.ignore
+    assert len(result.commands) == 1
+    assert result.commands[0].type == CommandType.GROUP_ID
+    assert result.line_errors == []
+
+    padded = parse_message("\n\n  Group ID  \n")
+    assert len(padded.commands) == 1
+    assert padded.commands[0].type == CommandType.GROUP_ID
+    assert padded.line_errors == []
+
+
+def test_group_id_is_not_a_partial_match():
+    assert parse_command("群組ID查詢") is None
+    assert parse_command("請給我群組ID") is None
+    assert parse_command("group identity") is None
+    assert parse_command("groups id") is None
+    assert parse_message("群組ID謝謝").ignore
+
+
+def test_group_id_does_not_steal_other_commands():
+    translated = parse_command("翻譯 群組ID")
+    assert translated is not None
+    assert translated.type == CommandType.TRANSLATE
+    listed = parse_command("查詢")
+    assert listed is not None
+    assert listed.type == CommandType.LIST
+
+
+def test_group_id_mixed_into_multiline_is_unprocessed():
+    today = date(2026, 7, 20)
+    text = """7/21 9-12 Morris
+群組ID
+取消 7/22 9-21 Kelly
+  group id  """
+    result = parse_message(text, today=today)
+    assert [c.type for c in result.commands] == [
+        CommandType.ADD,
+        CommandType.CANCEL,
+    ]
+    assert len(result.line_errors) == 2
+    assert result.line_errors[0].line_no == 2
+    assert result.line_errors[0].raw == "群組ID"
+    assert result.line_errors[0].command is None
+    assert result.line_errors[1].line_no == 4
+    assert result.line_errors[1].raw == "group id"
+    for err in result.line_errors:
+        assert err.error is not None
+        assert "單獨送出" in err.error
+        assert "群組ID" in err.error

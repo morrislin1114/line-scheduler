@@ -7,6 +7,7 @@ from app.formatter import (
     format_add_success,
     format_cancel_success,
     format_day_result,
+    format_group_id_reply,
     format_list,
 )
 from app.models import Shift
@@ -90,3 +91,29 @@ def test_help_concise():
     assert "terjemahkan" in HELP_TEXT
     assert "語音" in HELP_TEXT
     assert "機器人" in HELP_TEXT
+    assert "群組ID" in HELP_TEXT
+    assert "group id" in HELP_TEXT
+    assert "聊天室" in HELP_TEXT
+
+
+def test_format_group_id_reply_by_source():
+    group = format_group_id_reply("group", group_id="Cgroup123")
+    assert group == "群組ID\nCgroup123"
+    assert group.splitlines()[-1] == "Cgroup123"
+
+    room = format_group_id_reply("room", room_id="Rroom456")
+    assert room == "目前為聊天室\nRroom456"
+    assert "聊天室" in room
+    assert room.splitlines()[-1] == "Rroom456"
+
+    user = format_group_id_reply(
+        "user",
+        group_id="user:Uuser789",
+        user_id="Uuser789",
+    )
+    assert user == "目前為 1對1 聊天（非群組）\nUuser789"
+    assert "1對1" in user
+    assert "非群組" in user
+    assert user.splitlines()[-1] == "Uuser789"
+    assert "user:" not in user
+    assert not user.endswith("user:Uuser789")
