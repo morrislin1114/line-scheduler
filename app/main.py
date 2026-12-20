@@ -1,7 +1,8 @@
-"""FastAPI entrypoint: LINE webhook + health check."""
+"""FastAPI entrypoint: LINE webhook, health check, and push API."""
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import threading
@@ -12,7 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from app.assistant import Assistant, ask_reply
 from app.config import get_settings
 from app.formatter import format_group_id_reply
-from app.line_client import LineClient
+from app.line_client import LineClient, LinePushError
 from app.models import Command, CommandType
 from app.parser import parse_message
 from app.service import ScheduleService
@@ -41,6 +42,13 @@ if not settings.xai_api_key:
     logger.warning(
         "XAI_API_KEY is empty — 翻譯, 機器人, and voice transcription will be unavailable"
     )
+if settings.push_api_key:
+    logger.info(
+        "Push API enabled (allowlist=%d)",
+        len(settings.push_allowed_to),
+    )
+else:
+    logger.info("PUSH_API_KEY is empty — POST /api/push is disabled")
 
 store = ShiftStore(
     settings.database_path,
@@ -65,7 +73,7 @@ app = FastAPI(title="LINE Shift Scheduler", version="1.2.0")
 
 
 @app.get("/health")
-def health() -> Dict[str, str]:
+def health() -> Dict[str, Any]:
     db_ok = store.ping()
     return {
         "status": "ok" if db_ok else "degraded",
@@ -74,7 +82,153 @@ def health() -> Dict[str, str]:
         "has_secret": str(bool(settings.line_channel_secret)).lower(),
         "has_token": str(bool(settings.line_channel_access_token)).lower(),
         "has_xai_key": str(bool(settings.xai_api_key)).lower(),
+        "has_push_api_key": bool(settings.push_api_key),
     }
+
+
+MAX_PUSH_MESSAGES = 5
+MAX_PUSH_TEXT_CHARS = 5000
+
+
+def _bearer_token(authorization: Optional[str]) -> Optional[str]:
+    """Return the credential from 'Bearer <key>', ignoring case and extra space."""
+    if not authorization:
+        return None
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def _key_matches(provided: str, expected: str) -> bool:
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _push_authorized(authorization: Optional[str], x_api_key: Optional[str]) -> bool:
+    candidates: list[str] = []
+    bearer = _bearer_token(authorization)
+    if bearer:
+        candidates.append(bearer)
+    if x_api_key is not None and x_api_key.strip():
+        candidates.append(x_api_key.strip())
+    if not candidates:
+        return False
+    matched = False
+    for candidate in candidates:
+        matched = _key_matches(candidate, settings.push_api_key) or matched
+    return matched
+
+
+def _parse_push_body(body: Any) -> tuple[str, list[str]]:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Request body must be a JSON object")
+
+    raw_to = body.get("to")
+    if not isinstance(raw_to, str) or not raw_to.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Field 'to' must be a non-empty string",
+        )
+    to = raw_to.strip()
+
+    text_given = "text" in body and body["text"] is not None
+    messages_given = "messages" in body and body["messages"] is not None
+    if text_given and messages_given:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide either 'text' or 'messages', not both",
+        )
+    if not text_given and not messages_given:
+        raise HTTPException(status_code=422, detail="Provide 'text' or 'messages'")
+
+    if text_given:
+        text = body["text"]
+        if not isinstance(text, str):
+            raise HTTPException(status_code=422, detail="Field 'text' must be a string")
+        texts = [text]
+    else:
+        messages = body["messages"]
+        if not isinstance(messages, list) or not all(
+            isinstance(item, str) for item in messages
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Field 'messages' must be an array of strings",
+            )
+        if not 1 <= len(messages) <= MAX_PUSH_MESSAGES:
+            raise HTTPException(
+                status_code=422,
+                detail="Field 'messages' must contain 1 to 5 items",
+            )
+        texts = list(messages)
+
+    for text in texts:
+        if not text.strip():
+            raise HTTPException(status_code=422, detail="Message text must not be blank")
+        if len(text) > MAX_PUSH_TEXT_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail="Message text exceeds 5000 characters",
+            )
+    return to, texts
+
+
+def _safe_push_detail(message: str) -> str:
+    """Remove credentials so a 502 body cannot leak secrets."""
+    redacted = message
+    for secret in (
+        settings.line_channel_access_token,
+        settings.line_channel_secret,
+        settings.push_api_key,
+    ):
+        if secret:
+            redacted = redacted.replace(secret, "[redacted]")
+    if "authorization" in redacted.lower() or "bearer " in redacted.lower():
+        return "LINE push failed"
+    redacted = redacted.strip()
+    return redacted or "LINE push failed"
+
+
+@app.post("/api/push")
+async def push_api(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> Dict[str, Any]:
+    if not settings.push_api_key:
+        raise HTTPException(status_code=503, detail="Push API is not configured")
+    if not _push_authorized(authorization, x_api_key):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not settings.line_channel_access_token:
+        raise HTTPException(
+            status_code=503,
+            detail="LINE channel access token is not configured",
+        )
+
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=422, detail="Invalid JSON") from None
+
+    to, texts = _parse_push_body(body)
+    if settings.push_allowed_to and to not in settings.push_allowed_to:
+        raise HTTPException(status_code=403, detail="Recipient is not allowed")
+
+    try:
+        line.push_messages(to, texts)
+    except LinePushError as exc:
+        detail = _safe_push_detail(str(exc))
+        logger.warning("LINE push failed: %s", detail)
+        raise HTTPException(status_code=502, detail=detail) from None
+    except Exception:
+        logger.error("LINE push failed unexpectedly")
+        raise HTTPException(status_code=502, detail="LINE push failed") from None
+
+    logger.info("Push ok to=%s count=%d", to, len(texts))
+    return {"ok": True, "to": to, "message_count": len(texts)}
 
 
 @app.post("/webhook")

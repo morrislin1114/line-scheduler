@@ -1,4 +1,4 @@
-"""LINE Messaging API helpers: signature, reply, profile."""
+"""LINE Messaging API helpers: signature, reply, push, profile."""
 
 from __future__ import annotations
 
@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 LINE_API_BASE = "https://api.line.me/v2/bot"
 LINE_DATA_API_BASE = "https://api-data.line.me/v2/bot"
+
+
+class LinePushError(Exception):
+    """LINE push failed. The message never includes credentials."""
 
 
 class LineClient:
@@ -65,6 +69,37 @@ class LineClient:
                     logger.info("LINE reply ok")
         except httpx.HTTPError as exc:
             logger.exception("LINE reply request error: %s", exc)
+
+    def _redact(self, text: str) -> str:
+        token = self.channel_access_token
+        if token:
+            return text.replace(token, "[redacted]")
+        return text
+
+    def push_messages(self, to: str, texts: list[str]) -> None:
+        """Push text messages. Raises LinePushError without leaking the token."""
+        payload = {
+            "to": to,
+            "messages": [{"type": "text", "text": text} for text in texts],
+        }
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.post(
+                    f"{LINE_API_BASE}/message/push",
+                    headers=self._headers(),
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            logger.error("LINE push request failed: %s", type(exc).__name__)
+            raise LinePushError("LINE push request failed") from None
+        if not 200 <= resp.status_code < 300:
+            safe_body = self._redact(resp.text or "")[:300]
+            logger.error("LINE push failed: %s %s", resp.status_code, safe_body)
+            raise LinePushError(f"LINE push failed ({resp.status_code})")
+
+    def push_text(self, to: str, text: str) -> None:
+        """Push a single text message."""
+        self.push_messages(to, [text])
 
     def get_display_name(
         self,
