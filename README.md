@@ -115,7 +115,7 @@ terjemahkan ke bahasa Cina Besok masuk jam 9
 
 - Python 3.11+ / FastAPI
 - **資料庫**：優先 `DATABASE_URL` → **PostgreSQL**（建議 Neon 免費）；未設定則 **SQLite**
-- LINE Messaging API（Webhook + Reply）
+- LINE Messaging API（Webhook、Reply，以及需金鑰的 Push）
 - 翻譯與問答：xAI Responses API（`XAI_API_KEY`，預設模型 `grok-4.7`）
 
 ## 快速開始（本機）
@@ -141,6 +141,10 @@ DATABASE_PATH=./data/shifts.db
 # DATABASE_URL=postgresql://user:pass@host/db?sslmode=require
 # 翻譯與「機器人」問答（沒設也能排班，只是這兩項會回覆尚未設定）：
 # XAI_API_KEY=your_xai_api_key
+# 主動推播（沒設則 POST /api/push 回 503，不會開放無認證推播）：
+# PUSH_API_KEY=your_push_api_key
+# 選用白名單，逗號分隔。空白代表不限制對象：
+# PUSH_ALLOWED_TO=Uxxxxxxxx,Cxxxxxxxx
 ```
 
 ### 2. 建立 LINE Messaging API Channel
@@ -178,6 +182,53 @@ https://<你的-ngrok-網域>/webhook
 
 > 本機除錯若暫時跳過簽章驗證，可設 `SKIP_SIGNATURE_VERIFY=true`（**正式環境請關閉**）。
 
+## 主動推播 API
+
+群組裡的指令仍用 Reply 回覆。若要從外部系統主動發 LINE 訊息，呼叫 `POST /api/push`。沒有設定 `PUSH_API_KEY` 時此端點回 **503**，不會開放無認證推播。
+
+| 變數 | 說明 |
+|------|------|
+| `PUSH_API_KEY` | 推播 API 金鑰。未設定或空白時，`POST /api/push` 回 503 |
+| `PUSH_ALLOWED_TO` | 選用。允許的 userId、groupId 或 roomId，以逗號分隔。各項會去掉前後空白，空項目會忽略。留空表示不限制對象。正式環境建議設定白名單 |
+
+認證擇一即可（金鑰用常數時間比較，錯誤或沒帶都回 **401**）：
+
+- `Authorization: Bearer <PUSH_API_KEY>`（`Bearer` 不分大小寫，前後與多餘空白會忽略）
+- `X-API-Key: <PUSH_API_KEY>`
+
+`to` 可填「群組ID」指令回覆的 groupId、roomId，或使用者的 userId。`text` 與 `messages` 請二擇一：單則文字，或 1 到 5 則文字。每則不可為空白，最多 5000 字。
+
+```bash
+curl -X POST https://你的網址/api/push \
+  -H "Authorization: Bearer $PUSH_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","text":"排班提醒：明天 9:00"}'
+```
+
+```bash
+curl -X POST https://你的網址/api/push \
+  -H "X-API-Key: $PUSH_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","messages":["第一則","第二則"]}'
+```
+
+成功時回 **200**：
+
+```json
+{"ok": true, "to": "Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "message_count": 1}
+```
+
+| 狀態碼 | 情況 |
+|--------|------|
+| 200 | 已交給 LINE |
+| 401 | 沒帶金鑰或金鑰錯誤 |
+| 403 | 有設 `PUSH_ALLOWED_TO`，但 `to` 不在名單內 |
+| 422 | 請求不符合規格（`to` 空白、訊息空白、超過 5 則、超過 5000 字、同時給 `text` 與 `messages`、兩者都沒給） |
+| 502 | LINE API 呼叫失敗（回應不會帶出 token 或 Authorization） |
+| 503 | 尚未設定 `PUSH_API_KEY`，或尚未設定 `LINE_CHANNEL_ACCESS_TOKEN` |
+
+健康檢查的 `has_push_api_key` 為 `true` 或 `false`，用來確認 Render 是否已讀到金鑰，不會回傳金鑰本身。主動推播會計入 LINE 訊息則數。
+
 ## 部署到 Render（新手逐步）
 
 Repo 已在 GitHub：https://github.com/morrislin1114/line-scheduler
@@ -214,6 +265,8 @@ Repo 已在 GitHub：https://github.com/morrislin1114/line-scheduler
 | `LINE_CHANNEL_ACCESS_TOKEN` | Messaging API 分頁的 **Channel access token**（長字串） |
 | `DATABASE_URL` | **先做下方「使用 Neon 免費資料庫」**，再把連線字串貼這裡 |
 | `XAI_API_KEY` | 翻譯用。到 [xAI Console](https://console.x.ai/) 建立 API key。沒設則翻譯不可用，排班不受影響 |
+| `PUSH_API_KEY` | 選用。`POST /api/push` 的金鑰。沒設則該端點回 503 |
+| `PUSH_ALLOWED_TO` | 選用。允許推播的 userId／groupId／roomId，逗號分隔。留空表示不限制 |
 
 > 正式排班**強烈建議**設 `DATABASE_URL`（Neon）。  
 > 若暫時不加，可設 `DATABASE_PATH=/tmp/shifts.db`，但 Render 重啟／sleep **可能整包掉班表**。
@@ -340,7 +393,8 @@ Render Free 的 Web 磁碟**不持久**（sleep／重啟常清檔）。班表應
      "db": "postgres",
      "db_ok": "true",
      "has_secret": "true",
-     "has_token": "true"
+     "has_token": "true",
+     "has_push_api_key": false
    }
    ```
 
@@ -349,6 +403,8 @@ Render Free 的 Web 磁碟**不持久**（sleep／重啟常清檔）。班表應
 | `"db":"postgres","db_ok":"true"` | Neon 已接上，可正式用 |
 | `"db":"sqlite"` | 沒讀到 `DATABASE_URL`（檢查 Key 名稱是否完全是 `DATABASE_URL`、是否已 Save + Redeploy） |
 | `"db_ok":"false"` / `status":"degraded"` | 連線失敗（密碼錯、字串被截斷、缺 `sslmode=require`、Neon 專案暫停） |
+| `"has_push_api_key": true` | 已讀到 `PUSH_API_KEY`（回應只有布林值，不會帶出金鑰） |
+| `"has_push_api_key": false` | 尚未設定推播金鑰，`POST /api/push` 會回 503 |
 | 網站打不開 | Render 在 sleep：多等 30–60 秒再重整 |
 
 5. 在 LINE 群組測試：
@@ -393,7 +449,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ### 注意：免費方案其他限制
 
 - Render **Free** Web 一段時間沒流量會**睡著**，第一次回應可能慢 30–60 秒（DB 在 Neon 上，醒來後資料仍在）。
-- LINE 免費訊息有月額度；本 bot **只用 Reply**，不主動 Push。
+- LINE 免費訊息有月額度。群組指令使用 Reply。`POST /api/push` 是另外的主動推播，有設定 `PUSH_API_KEY` 才會啟用，同樣計入 LINE 訊息則數。
 
 ## 開發與測試
 
@@ -406,13 +462,13 @@ pytest -q
 
 ```
 app/
-  main.py          # /webhook, /health
+  main.py          # /webhook, /health, /api/push
   config.py
   parser.py        # 指令解析
   service.py       # 業務邏輯
   storage.py       # Postgres / SQLite
   formatter.py     # 回覆格式
-  line_client.py   # 簽章、reply、顯示名稱
+  line_client.py   # 簽章、reply、push、顯示名稱
   translator.py    # 中文↔印尼文（xAI）
   transcriber.py   # 語音轉文字（xAI）
   models.py
