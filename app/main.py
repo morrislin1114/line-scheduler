@@ -1,12 +1,16 @@
-"""FastAPI entrypoint: LINE webhook, health check, and push API."""
+"""FastAPI entrypoint: LINE webhook, health check, push API, and media."""
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
+import re
+import secrets
 import threading
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 
@@ -34,6 +38,98 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
+
+# Prepared push item: LINE object, plus image bytes that still need a public URL.
+_Prepared = tuple[Dict[str, Any], Optional[tuple[str, bytes]]]
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_EXT_BY_CONTENT_TYPE = {"image/png": "png", "image/jpeg": "jpg"}
+_MEDIA_FILENAME_RE = re.compile(r"^([A-Za-z0-9_-]{43})\.(png|jpg)$")
+_DATA_URL_RE = re.compile(
+    r"^data:image/[A-Za-z0-9.+-]+;base64,(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _secret_values() -> list[str]:
+    values: list[str] = []
+    for secret in (
+        settings.line_channel_access_token,
+        settings.line_channel_secret,
+        settings.push_api_key,
+    ):
+        if secret:
+            values.append(secret)
+    return values
+
+
+def _redact_secrets(text: str) -> str:
+    redacted = text
+    for secret in _secret_values():
+        redacted = redacted.replace(secret, "[redacted]")
+    return redacted
+
+
+class _SecretRedactionFilter(logging.Filter):
+    """Drop channel tokens and the push API key from log lines and tracebacks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._is_secret_redaction = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        secrets_to_hide = _secret_values()
+        if not secrets_to_hide:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = ""
+        redacted = message
+        for secret in secrets_to_hide:
+            redacted = redacted.replace(secret, "[redacted]")
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+            record.message = redacted
+        if record.exc_info:
+            try:
+                exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                exc_text = ""
+            for secret in secrets_to_hide:
+                exc_text = exc_text.replace(secret, "[redacted]")
+            record.exc_text = exc_text
+            record.exc_info = None
+        return True
+
+
+def _install_log_redaction() -> None:
+    """Attach the redaction filter to app loggers and the process handlers.
+
+    Logger filters only run for records emitted on that logger, not for
+    records that propagate from a child. Caplog and other handlers therefore
+    see secrets unless the emitting logger redacts them first.
+    """
+
+    def _attach(target: Any) -> None:
+        target.filters = [
+            item
+            for item in target.filters
+            if not getattr(item, "_is_secret_redaction", False)
+        ]
+        target.addFilter(_SecretRedactionFilter())
+
+    for name in ("app.main", "app.line_client", "app.storage"):
+        _attach(logging.getLogger(name))
+    root = logging.getLogger()
+    for handler in root.handlers:
+        _attach(handler)
+
+
+_install_log_redaction()
+
 if not settings.line_channel_secret:
     logger.error("LINE_CHANNEL_SECRET is empty — webhook signature will fail")
 if not settings.line_channel_access_token:
@@ -122,7 +218,156 @@ def _push_authorized(authorization: Optional[str], x_api_key: Optional[str]) -> 
     return matched
 
 
-def _parse_push_body(body: Any) -> tuple[str, list[str]]:
+def _validate_text(text: str) -> None:
+    if not text.strip():
+        raise HTTPException(status_code=422, detail="Message text must not be blank")
+    if len(text) > MAX_PUSH_TEXT_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail="Message text exceeds 5000 characters",
+        )
+
+
+def _is_https_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if any(char.isspace() for char in value):
+        return False
+    parsed = urlsplit(value)
+    return parsed.scheme == "https" and bool(parsed.hostname)
+
+
+def _field_given(item: Dict[str, Any], key: str) -> bool:
+    return key in item and item[key] is not None
+
+
+def _decode_image_base64(value: Any) -> tuple[str, bytes]:
+    """Return (content_type, bytes) for a PNG or JPEG, or raise 422."""
+    if not isinstance(value, str):
+        raise HTTPException(
+            status_code=422,
+            detail="imageBase64 must be a base64 PNG or JPEG",
+        )
+    raw = value.strip()
+    if not raw:
+        raise HTTPException(
+            status_code=422,
+            detail="imageBase64 must be a base64 PNG or JPEG",
+        )
+    max_chars = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
+    # Reject absurd payloads before decoding. The limit leaves room for a
+    # data-URL prefix and line wrapping around a 5 MB image.
+    if len(raw) > max_chars * 2:
+        raise HTTPException(status_code=422, detail="Image exceeds 5 MB")
+    if raw.lower().startswith("data:"):
+        match = _DATA_URL_RE.match(raw)
+        if match is None:
+            raise HTTPException(
+                status_code=422,
+                detail="imageBase64 must be a base64 PNG or JPEG",
+            )
+        encoded = match.group(1)
+    else:
+        encoded = raw
+    compact = "".join(encoded.split())
+    if not compact:
+        raise HTTPException(
+            status_code=422,
+            detail="imageBase64 must be a base64 PNG or JPEG",
+        )
+    if len(compact) > max_chars:
+        raise HTTPException(status_code=422, detail="Image exceeds 5 MB")
+    padding = (-len(compact)) % 4
+    try:
+        data = base64.b64decode(compact + ("=" * padding), validate=True)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="imageBase64 is not valid base64",
+        ) from None
+    if not data:
+        raise HTTPException(
+            status_code=422,
+            detail="imageBase64 must be a PNG or JPEG",
+        )
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=422, detail="Image exceeds 5 MB")
+    if data.startswith(PNG_MAGIC):
+        return "image/png", data
+    if data.startswith(JPEG_MAGIC):
+        return "image/jpeg", data
+    raise HTTPException(status_code=422, detail="imageBase64 must be a PNG or JPEG")
+
+
+def _prepare_image(item: Dict[str, Any]) -> _Prepared:
+    has_base64 = _field_given(item, "imageBase64")
+    has_url = _field_given(item, "originalContentUrl")
+    if has_base64 and has_url:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide either 'imageBase64' or 'originalContentUrl', not both",
+        )
+    if has_base64:
+        content_type, data = _decode_image_base64(item["imageBase64"])
+        return {"type": "image"}, (content_type, data)
+    if not has_url:
+        raise HTTPException(
+            status_code=422,
+            detail="Image message requires 'originalContentUrl' or 'imageBase64'",
+        )
+    original = item["originalContentUrl"]
+    if not _is_https_url(original):
+        raise HTTPException(
+            status_code=422,
+            detail="originalContentUrl must be an https URL",
+        )
+    if _field_given(item, "previewImageUrl"):
+        preview = item["previewImageUrl"]
+        if not _is_https_url(preview):
+            raise HTTPException(
+                status_code=422,
+                detail="previewImageUrl must be an https URL",
+            )
+    else:
+        preview = original
+    return (
+        {
+            "type": "image",
+            "originalContentUrl": original,
+            "previewImageUrl": preview,
+        },
+        None,
+    )
+
+
+def _prepare_message(item: Any) -> _Prepared:
+    if isinstance(item, str):
+        _validate_text(item)
+        return {"type": "text", "text": item}, None
+    if not isinstance(item, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Field 'messages' must be an array of text or image items",
+        )
+    message_type = item.get("type")
+    if message_type == "text":
+        text = item.get("text")
+        if not isinstance(text, str):
+            raise HTTPException(
+                status_code=422,
+                detail="Text message field 'text' must be a string",
+            )
+        _validate_text(text)
+        return {"type": "text", "text": text}, None
+    if message_type == "image":
+        return _prepare_image(item)
+    raise HTTPException(
+        status_code=422,
+        detail="Message type must be 'text' or 'image'",
+    )
+
+
+def _parse_push_body(body: Any) -> tuple[str, list[_Prepared]]:
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="Request body must be a JSON object")
 
@@ -148,44 +393,86 @@ def _parse_push_body(body: Any) -> tuple[str, list[str]]:
         text = body["text"]
         if not isinstance(text, str):
             raise HTTPException(status_code=422, detail="Field 'text' must be a string")
-        texts = [text]
+        items: list[Any] = [text]
     else:
         messages = body["messages"]
-        if not isinstance(messages, list) or not all(
-            isinstance(item, str) for item in messages
-        ):
+        if not isinstance(messages, list):
             raise HTTPException(
                 status_code=422,
-                detail="Field 'messages' must be an array of strings",
+                detail="Field 'messages' must be an array of text or image items",
             )
         if not 1 <= len(messages) <= MAX_PUSH_MESSAGES:
             raise HTTPException(
                 status_code=422,
                 detail="Field 'messages' must contain 1 to 5 items",
             )
-        texts = list(messages)
+        items = list(messages)
 
-    for text in texts:
-        if not text.strip():
-            raise HTTPException(status_code=422, detail="Message text must not be blank")
-        if len(text) > MAX_PUSH_TEXT_CHARS:
-            raise HTTPException(
-                status_code=422,
-                detail="Message text exceeds 5000 characters",
-            )
-    return to, texts
+    return to, [_prepare_message(item) for item in items]
+
+
+def _header_first(request: Request, name: str) -> str:
+    value = request.headers.get(name)
+    if not value:
+        return ""
+    return value.split(",")[0].strip()
+
+
+def _forwarded_host_ok(host: str) -> bool:
+    if not host or any(char.isspace() for char in host):
+        return False
+    return not any(char in host for char in "/\\@?")
+
+
+def _public_base_url(request: Request) -> str:
+    """Base URL LINE uses to download an embedded image.
+
+    PUBLIC_BASE_URL wins when it is set. Otherwise use the proxy headers
+    Render already sends (X-Forwarded-Proto plus X-Forwarded-Host or Host),
+    so the link is https without another environment variable. If those
+    headers are missing, use request.base_url.
+    """
+    configured = settings.public_base_url.strip().rstrip("/")
+    if configured:
+        return configured
+    proto = _header_first(request, "x-forwarded-proto").lower()
+    host = _header_first(request, "x-forwarded-host") or _header_first(request, "host")
+    if proto in {"http", "https"} and _forwarded_host_ok(host):
+        return f"{proto}://{host}"
+    return str(request.base_url).rstrip("/")
+
+
+def _bind_media_urls(prepared: list[_Prepared], request: Request) -> list[Dict[str, Any]]:
+    """Persist embedded images and return LINE message objects."""
+    base_url = _public_base_url(request)
+    messages: list[Dict[str, Any]] = []
+    for payload, media in prepared:
+        if media is None:
+            messages.append(payload)
+            continue
+        content_type, data = media
+        ext = _EXT_BY_CONTENT_TYPE[content_type]
+        token = secrets.token_urlsafe(32)
+        store.save_push_media(
+            token,
+            content_type,
+            data,
+            ttl_seconds=settings.media_ttl_seconds,
+        )
+        url = f"{base_url}/media/{token}.{ext}"
+        messages.append(
+            {
+                "type": "image",
+                "originalContentUrl": url,
+                "previewImageUrl": url,
+            }
+        )
+    return messages
 
 
 def _safe_push_detail(message: str) -> str:
     """Remove credentials so a 502 body cannot leak secrets."""
-    redacted = message
-    for secret in (
-        settings.line_channel_access_token,
-        settings.line_channel_secret,
-        settings.push_api_key,
-    ):
-        if secret:
-            redacted = redacted.replace(secret, "[redacted]")
+    redacted = _redact_secrets(message)
     if "authorization" in redacted.lower() or "bearer " in redacted.lower():
         return "LINE push failed"
     redacted = redacted.strip()
@@ -210,25 +497,62 @@ async def push_api(
 
     try:
         body = await request.json()
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=422,
+            detail="Request body must be valid UTF-8",
+        ) from None
     except json.JSONDecodeError:
         raise HTTPException(status_code=422, detail="Invalid JSON") from None
 
-    to, texts = _parse_push_body(body)
+    to, prepared = _parse_push_body(body)
     if settings.push_allowed_to and to not in settings.push_allowed_to:
         raise HTTPException(status_code=403, detail="Recipient is not allowed")
 
+    messages = _bind_media_urls(prepared, request)
     try:
-        line.push_messages(to, texts)
+        line.push_messages(to, messages)
     except LinePushError as exc:
         detail = _safe_push_detail(str(exc))
         logger.warning("LINE push failed: %s", detail)
         raise HTTPException(status_code=502, detail=detail) from None
-    except Exception:
-        logger.error("LINE push failed unexpectedly")
+    except Exception as exc:
+        logger.error(
+            "LINE push failed unexpectedly: %s",
+            _redact_secrets(f"{type(exc).__name__}: {exc}"),
+        )
         raise HTTPException(status_code=502, detail="LINE push failed") from None
 
-    logger.info("Push ok to=%s count=%d", to, len(texts))
-    return {"ok": True, "to": to, "message_count": len(texts)}
+    logger.info("Push ok to=%s count=%d", to, len(messages))
+    return {"ok": True, "to": to, "message_count": len(messages)}
+
+
+def _media_response(filename: str) -> Response:
+    match = _MEDIA_FILENAME_RE.fullmatch(filename)
+    if match is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    token, ext = match.group(1), match.group(2)
+    found = store.get_push_media(token)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    content_type, data = found
+    if _EXT_BY_CONTENT_TYPE.get(content_type) != ext:
+        raise HTTPException(status_code=404, detail="Not found")
+    return Response(
+        content=data,
+        status_code=200,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Length": str(len(data)),
+        },
+    )
+
+
+@app.api_route("/media/{filename}", methods=["GET", "HEAD"])
+def media(filename: str) -> Response:
+    """Serve a temporary push image. The unguessable token is the only guard."""
+    return _media_response(filename)
 
 
 @app.post("/webhook")

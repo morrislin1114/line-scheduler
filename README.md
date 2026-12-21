@@ -145,6 +145,10 @@ DATABASE_PATH=./data/shifts.db
 # PUSH_API_KEY=your_push_api_key
 # 選用白名單，逗號分隔。空白代表不限制對象：
 # PUSH_ALLOWED_TO=Uxxxxxxxx,Cxxxxxxxx
+# 內嵌圖片的公開網址。沒設會依請求自動推導（Render 不用另外加）：
+# PUBLIC_BASE_URL=https://your-service.onrender.com
+# 內嵌圖片保存秒數，預設 7 天（604800）：
+# MEDIA_TTL_SECONDS=604800
 ```
 
 ### 2. 建立 LINE Messaging API Channel
@@ -190,13 +194,28 @@ https://<你的-ngrok-網域>/webhook
 |------|------|
 | `PUSH_API_KEY` | 推播 API 金鑰。未設定或空白時，`POST /api/push` 回 503 |
 | `PUSH_ALLOWED_TO` | 選用。允許的 userId、groupId 或 roomId，以逗號分隔。各項會去掉前後空白，空項目會忽略。留空表示不限制對象。正式環境建議設定白名單 |
+| `PUBLIC_BASE_URL` | 選用。內嵌圖片的公開網址，結尾 `/` 會去掉。沒設就依請求的 `X-Forwarded-Proto` 與 `X-Forwarded-Host`／`Host` 推導。Render 不用加 |
+| `MEDIA_TTL_SECONDS` | 選用。內嵌圖片保存秒數，預設 `604800`（7 天） |
 
 認證擇一即可（金鑰用常數時間比較，錯誤或沒帶都回 **401**）：
 
 - `Authorization: Bearer <PUSH_API_KEY>`（`Bearer` 不分大小寫，前後與多餘空白會忽略）
 - `X-API-Key: <PUSH_API_KEY>`
 
-`to` 可填「群組ID」指令回覆的 groupId、roomId，或使用者的 userId。`text` 與 `messages` 請二擇一：單則文字，或 1 到 5 則文字。每則不可為空白，最多 5000 字。
+`to` 可填「群組ID」指令回覆的 groupId、roomId，或使用者的 userId。`text` 與 `messages` 請二擇一。
+
+- `text`：一則文字。不可為空白，最多 5000 字。
+- `messages`：1 到 5 則，可以是純字串，或 LINE 訊息物件，兩者可混在同一陣列。
+
+訊息物件：
+
+| 種類 | 格式 |
+|------|------|
+| 文字 | `{"type":"text","text":"..."}`。規則與純字串相同 |
+| 外部圖片 | `{"type":"image","originalContentUrl":"https://...","previewImageUrl":"https://..."}`。`previewImageUrl` 可省略，省略時與 `originalContentUrl` 相同。兩個網址都必須是 `https://` |
+| 內嵌圖片 | `{"type":"image","imageBase64":"<base64 或 data:image/...;base64,...>"}`。只接受 PNG、JPEG，解碼後最大 5 MB |
+
+同一則圖片不要同時給 `imageBase64` 和 `originalContentUrl`。
 
 ```bash
 curl -X POST https://你的網址/api/push \
@@ -212,6 +231,28 @@ curl -X POST https://你的網址/api/push \
   -d '{"to":"Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","messages":["第一則","第二則"]}'
 ```
 
+外部 HTTPS 圖片（預覽網址可省略）：
+
+```bash
+curl -X POST https://你的網址/api/push \
+  -H "Authorization: Bearer $PUSH_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","messages":["排班提醒",{"type":"image","originalContentUrl":"https://example.com/shift.png","previewImageUrl":"https://example.com/shift-preview.png"}]}'
+```
+
+內嵌圖片會先存進資料庫，再轉成 LINE 圖片訊息。網址是 `{公開網址}/media/{token}.png` 或 `.jpg`。`token` 是 256-bit 亂數，沒有另外的登入檢查。LINE 的伺服器會來抓這張圖，所以服務必須能從公網用 HTTPS 打開。
+
+在 Render 上不用為這件事新增環境變數：沒設 `PUBLIC_BASE_URL` 時，程式用請求的 `X-Forwarded-Proto` 與 `X-Forwarded-Host`（或 `Host`）組成 `https://` 網址。若自動推導的網址不對，再設 `PUBLIC_BASE_URL`（結尾的 `/` 會去掉）。
+
+圖片預設保存 7 天（`MEDIA_TTL_SECONDS`，預設 `604800`）。過期、檔名不合、副檔名和實際格式不符，`GET` 與 `HEAD /media/{token}.ext` 都回 **404**。找得到時直接回傳圖片 bytes（`Content-Type` 為 `image/png` 或 `image/jpeg`，`Cache-Control: public, max-age=86400`），不會轉址。
+
+```bash
+curl -X POST https://你的網址/api/push \
+  -H "Authorization: Bearer $PUSH_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","messages":[{"type":"text","text":"請看班表"},{"type":"image","imageBase64":"data:image/png;base64,iVBORw0KGgo..."}]}'
+```
+
 成功時回 **200**：
 
 ```json
@@ -223,11 +264,11 @@ curl -X POST https://你的網址/api/push \
 | 200 | 已交給 LINE |
 | 401 | 沒帶金鑰或金鑰錯誤 |
 | 403 | 有設 `PUSH_ALLOWED_TO`，但 `to` 不在名單內 |
-| 422 | 請求不符合規格（`to` 空白、訊息空白、超過 5 則、超過 5000 字、同時給 `text` 與 `messages`、兩者都沒給） |
-| 502 | LINE API 呼叫失敗（回應不會帶出 token 或 Authorization） |
+| 422 | 請求不符合規格（`to` 空白、訊息空白、超過 5 則、超過 5000 字、同時給 `text` 與 `messages`、兩者都沒給、圖片網址不是 `https://`、同時給兩種圖片來源、base64 壞掉、不是 PNG/JPEG、超過 5 MB、body 不是合法 UTF-8） |
+| 502 | LINE API 呼叫失敗（回應與錯誤日誌不會帶出 channel access token 或 push API key） |
 | 503 | 尚未設定 `PUSH_API_KEY`，或尚未設定 `LINE_CHANNEL_ACCESS_TOKEN` |
 
-健康檢查的 `has_push_api_key` 為 `true` 或 `false`，用來確認 Render 是否已讀到金鑰，不會回傳金鑰本身。主動推播會計入 LINE 訊息則數。
+健康檢查的 `has_push_api_key` 為 `true` 或 `false`，用來確認 Render 是否已讀到金鑰，不會回傳金鑰本身。主動推播會計入 LINE 訊息則數。圖片也算一則。
 
 ## 部署到 Render（新手逐步）
 
@@ -267,6 +308,8 @@ Repo 已在 GitHub：https://github.com/morrislin1114/line-scheduler
 | `XAI_API_KEY` | 翻譯用。到 [xAI Console](https://console.x.ai/) 建立 API key。沒設則翻譯不可用，排班不受影響 |
 | `PUSH_API_KEY` | 選用。`POST /api/push` 的金鑰。沒設則該端點回 503 |
 | `PUSH_ALLOWED_TO` | 選用。允許推播的 userId／groupId／roomId，逗號分隔。留空表示不限制 |
+
+內嵌圖片**不用**再加環境變數。`PUBLIC_BASE_URL` 與 `MEDIA_TTL_SECONDS` 都是選用；沒設時網址會依 Render 的代理標頭推導，圖片保存 7 天。
 
 > 正式排班**強烈建議**設 `DATABASE_URL`（Neon）。  
 > 若暫時不加，可設 `DATABASE_PATH=/tmp/shifts.db`，但 Render 重啟／sleep **可能整包掉班表**。
@@ -325,7 +368,7 @@ Render Free 的 Web 磁碟**不持久**（sleep／重啟常清檔）。班表應
 | Render 本機 SQLite | 設定簡單，但 Free 上**易掉資料** |
 | Render Free Postgres | 也可用，但整顆 DB 約 **建立後 30 天到期**（不是只刪舊資料） |
 
-程式只要讀環境變數 **`DATABASE_URL`**，**不用改 code、不用手動建表**（啟動時會自動建立 `shifts`）。
+程式只要讀環境變數 **`DATABASE_URL`**，**不用改 code、不用手動建表**（啟動時會自動建立 `shifts` 與推播圖片用的 `push_media`）。
 
 ### 步驟 1：註冊 Neon 並建立專案
 
@@ -441,7 +484,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 |------|------|
 | Render 已設 `DATABASE_URL` 但 health 仍是 `sqlite` | Key 必須完全是 `DATABASE_URL`；改完要 **Save + Redeploy**；Logs 裡應有 `ShiftStore backend=postgres` |
 | `db_ok` 為 false | 重新從 Neon 複製 URI；確認密碼特殊字元完整；URL 需含 `sslmode=require` |
-| 會不會要手動建表？ | **不用**。App 啟動會 `CREATE TABLE IF NOT EXISTS shifts` |
+| 會不會要手動建表？ | **不用**。App 啟動會建立 `shifts` 與 `push_media` |
 | Neon 免費會不會 30 天刪整庫？ | **不會像 Render Free Postgres 那樣 30 天到期砍庫**（仍受 Neon 免費方案用量限制，以官網為準） |
 | 連線字串洩漏了怎麼辦？ | 到 Neon 重設角色密碼 / 換連線密，並更新 Render 的 `DATABASE_URL` |
 | 舊的 SQLite 資料會自動搬到 Neon 嗎？ | **不會**。接上 Neon 後是新庫；需在群組重新輸入排班，或自行匯出匯入 |
@@ -462,7 +505,7 @@ pytest -q
 
 ```
 app/
-  main.py          # /webhook, /health, /api/push
+  main.py          # /webhook, /health, /api/push, /media
   config.py
   parser.py        # 指令解析
   service.py       # 業務邏輯
