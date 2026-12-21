@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
 import httpx
 
@@ -63,12 +63,15 @@ class LineClient:
                         "LINE reply failed: %s %s — check CHANNEL_ACCESS_TOKEN "
                         "and replyToken validity",
                         resp.status_code,
-                        resp.text,
+                        self._redact(resp.text)[:300],
                     )
                 else:
                     logger.info("LINE reply ok")
         except httpx.HTTPError as exc:
-            logger.exception("LINE reply request error: %s", exc)
+            logger.error(
+                "LINE reply request error: %s",
+                self._redact(f"{type(exc).__name__}: {exc}"),
+            )
 
     def _redact(self, text: str) -> str:
         token = self.channel_access_token
@@ -76,12 +79,27 @@ class LineClient:
             return text.replace(token, "[redacted]")
         return text
 
-    def push_messages(self, to: str, texts: list[str]) -> None:
-        """Push text messages. Raises LinePushError without leaking the token."""
-        payload = {
-            "to": to,
-            "messages": [{"type": "text", "text": text} for text in texts],
-        }
+    def push_messages(
+        self,
+        to: str,
+        texts: Sequence[Union[str, Mapping[str, Any]]],
+    ) -> None:
+        """Push text strings or LINE message objects.
+
+        A string is sent as a text message, which keeps push_text and the
+        original push_messages calls working. A mapping is sent as a LINE
+        message object (text or image). Errors and logs never include the
+        channel access token.
+        """
+        payload_messages: list[Dict[str, Any]] = []
+        for item in texts:
+            if isinstance(item, str):
+                payload_messages.append({"type": "text", "text": item})
+            elif isinstance(item, Mapping):
+                payload_messages.append(dict(item))
+            else:
+                raise LinePushError("Invalid LINE message")
+        payload = {"to": to, "messages": payload_messages}
         try:
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(
@@ -127,10 +145,15 @@ class LineClient:
                         return name
                 else:
                     logger.warning(
-                        "get profile failed: %s %s", resp.status_code, resp.text
+                        "get profile failed: %s %s",
+                        resp.status_code,
+                        self._redact(resp.text)[:300],
                     )
         except httpx.HTTPError as exc:
-            logger.exception("get profile error: %s", exc)
+            logger.error(
+                "get profile error: %s",
+                self._redact(f"{type(exc).__name__}: {exc}"),
+            )
 
         suffix = user_id[-4:] if user_id else "????"
         return f"User-{suffix}"
@@ -152,11 +175,14 @@ class LineClient:
                     if attempt < 2:
                         time.sleep(1)
         except httpx.HTTPError as exc:
-            logger.exception("LINE content request error: %s", exc)
+            logger.error(
+                "LINE content request error: %s",
+                self._redact(f"{type(exc).__name__}: {exc}"),
+            )
             raise
         if resp is None or resp.status_code != 200:
             code = resp.status_code if resp is not None else 0
-            detail = "" if resp is None else resp.text[:200]
+            detail = "" if resp is None else self._redact(resp.text)[:200]
             logger.error("LINE content failed: %s %s", code, detail)
             raise RuntimeError(f"LINE content {code}")
         return resp.content

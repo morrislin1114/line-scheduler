@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, List, Optional, Sequence, Union
 
@@ -113,6 +113,38 @@ class ShiftStore:
                     ON shifts (group_id, shift_date)
                     """
                 )
+            self._ensure_push_media(conn)
+
+    def _ensure_push_media(self, conn: Any) -> None:
+        """Temporary images for POST /api/push. Created on startup for both backends."""
+        if self.backend == "postgres":
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS push_media (
+                    token TEXT PRIMARY KEY,
+                    content_type TEXT NOT NULL,
+                    data BYTEA NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL
+                )
+                """
+            )
+        else:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS push_media (
+                    token TEXT PRIMARY KEY,
+                    content_type TEXT NOT NULL,
+                    data BLOB NOT NULL,
+                    expires_at TEXT NOT NULL
+                )
+                """
+            )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_push_media_expires_at
+            ON push_media (expires_at)
+            """
+        )
 
     def _row_to_shift(self, row: Any) -> Shift:
         if self.backend == "postgres":
@@ -305,6 +337,82 @@ class ShiftStore:
                 conn, f"DELETE FROM shifts WHERE id = {ph}", (shift.id,)
             )
             return shift
+
+    def _media_timestamp(self, value: datetime) -> Any:
+        """UTC timestamp in the backend's native form. SQLite uses a fixed-width ISO string."""
+        moment = value.astimezone(timezone.utc)
+        if self.backend == "postgres":
+            return moment
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond:06d}+00:00"
+
+    def _as_utc(self, value: Any) -> datetime:
+        if isinstance(value, datetime):
+            moment = value
+        else:
+            moment = datetime.fromisoformat(str(value))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc)
+
+    def _as_bytes(self, value: Any) -> bytes:
+        if isinstance(value, memoryview):
+            return value.tobytes()
+        if isinstance(value, bytes):
+            return value
+        return bytes(value)
+
+    def save_push_media(
+        self,
+        token: str,
+        content_type: str,
+        data: bytes,
+        *,
+        ttl_seconds: int,
+    ) -> None:
+        """Store an image and delete rows that have already expired."""
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=ttl_seconds)
+        ph = self._ph()
+        with self._conn() as conn:
+            self._execute(
+                conn,
+                f"DELETE FROM push_media WHERE expires_at <= {ph}",
+                (self._media_timestamp(now),),
+            )
+            self._execute(
+                conn,
+                f"""
+                INSERT INTO push_media (token, content_type, data, expires_at)
+                VALUES ({ph}, {ph}, {ph}, {ph})
+                """,
+                (
+                    token,
+                    content_type,
+                    data,
+                    self._media_timestamp(expires_at),
+                ),
+            )
+
+    def get_push_media(self, token: str) -> Optional[tuple[str, bytes]]:
+        """Return (content_type, bytes) for a live image, or None if missing or expired."""
+        ph = self._ph()
+        now = datetime.now(timezone.utc)
+        with self._conn() as conn:
+            row = self._execute(
+                conn,
+                f"""
+                SELECT content_type, data, expires_at
+                FROM push_media
+                WHERE token = {ph}
+                """,
+                (token,),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        if self._as_utc(record["expires_at"]) <= now:
+            return None
+        return str(record["content_type"]), self._as_bytes(record["data"])
 
     def ping(self) -> bool:
         """Return True if DB is reachable."""
