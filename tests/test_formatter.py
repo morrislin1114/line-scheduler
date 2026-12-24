@@ -94,6 +94,8 @@ def test_help_concise():
     assert "群組ID" in HELP_TEXT
     assert "group id" in HELP_TEXT
     assert "聊天室" in HELP_TEXT
+    assert "列印" in HELP_TEXT
+    assert "ibon" in HELP_TEXT
 
 
 def test_format_group_id_reply_by_source():

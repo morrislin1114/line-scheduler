@@ -21,6 +21,22 @@ class LinePushError(Exception):
     """LINE push failed. The message never includes credentials."""
 
 
+class LineReplyError(Exception):
+    """LINE reply failed. The message never includes credentials."""
+
+
+class LineContentError(Exception):
+    """LINE content download failed. status_code is the HTTP status when known."""
+
+    def __init__(self, status_code: int = 0, message: str = "LINE content failed") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class LineContentTooLarge(Exception):
+    """Downloaded LINE content exceeded the configured size limit."""
+
+
 class LineClient:
     def __init__(self, channel_secret: str, channel_access_token: str) -> None:
         self.channel_secret = channel_secret
@@ -51,6 +67,42 @@ class LineClient:
             "replyToken": reply_token,
             "messages": [{"type": "text", "text": text}],
         }
+        self._post_reply(payload)
+
+    def reply_messages(
+        self,
+        reply_token: str,
+        messages: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Reply with mixed LINE message objects. Raises LineReplyError on failure."""
+        if not reply_token:
+            raise LineReplyError("empty reply token")
+        payload_messages: list[Dict[str, Any]] = []
+        for item in messages:
+            if isinstance(item, Mapping):
+                payload_messages.append(dict(item))
+            else:
+                raise LineReplyError("Invalid LINE message")
+        if not payload_messages:
+            raise LineReplyError("empty messages")
+        payload = {"replyToken": reply_token, "messages": payload_messages}
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.post(
+                    f"{LINE_API_BASE}/message/reply",
+                    headers=self._headers(),
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            logger.error("LINE reply request error: %s", type(exc).__name__)
+            raise LineReplyError("LINE reply request failed") from None
+        if not 200 <= resp.status_code < 300:
+            safe_body = self._redact(resp.text or "")[:300]
+            logger.error("LINE reply failed: %s %s", resp.status_code, safe_body)
+            raise LineReplyError(f"LINE reply failed ({resp.status_code})")
+        logger.info("LINE reply ok")
+
+    def _post_reply(self, payload: Dict[str, Any]) -> None:
         try:
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(
@@ -186,3 +238,57 @@ class LineClient:
             logger.error("LINE content failed: %s %s", code, detail)
             raise RuntimeError(f"LINE content {code}")
         return resp.content
+
+    def download_message_content(
+        self,
+        message_id: str,
+        *,
+        max_bytes: int,
+    ) -> tuple[bytes, str]:
+        """Stream LINE content and abort if it exceeds max_bytes.
+
+        Returns (bytes, content_type). Raises LineContentError or LineContentTooLarge.
+        """
+        if not message_id:
+            raise LineContentError(0, "empty message id")
+        url = f"{LINE_DATA_API_BASE}/message/{message_id}/content"
+        headers = {"Authorization": f"Bearer {self.channel_access_token}"}
+        last_status = 0
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                for attempt in range(3):
+                    with client.stream("GET", url, headers=headers) as resp:
+                        last_status = resp.status_code
+                        if resp.status_code == 202 and attempt < 2:
+                            time.sleep(1)
+                            continue
+                        if resp.status_code in {404, 410}:
+                            raise LineContentError(resp.status_code, "LINE content expired")
+                        if resp.status_code != 200:
+                            logger.error("LINE content failed: %s", resp.status_code)
+                            raise LineContentError(resp.status_code)
+                        length_header = resp.headers.get("content-length")
+                        if length_header:
+                            try:
+                                declared = int(length_header)
+                            except ValueError:
+                                declared = 0
+                            if declared > max_bytes:
+                                raise LineContentTooLarge("file too large")
+                        chunks: list[bytes] = []
+                        total = 0
+                        for chunk in resp.iter_bytes():
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise LineContentTooLarge("file too large")
+                            chunks.append(chunk)
+                        content_type = (resp.headers.get("content-type") or "").split(";")[0].strip()
+                        return b"".join(chunks), content_type
+        except (LineContentError, LineContentTooLarge):
+            raise
+        except httpx.HTTPError as exc:
+            logger.error("LINE content request error: %s", type(exc).__name__)
+            raise LineContentError(0, "LINE content request failed") from None
+        raise LineContentError(last_status)

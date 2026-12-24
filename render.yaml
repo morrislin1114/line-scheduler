@@ -18,6 +18,12 @@ services:
         sync: false
       - key: PUSH_ALLOWED_TO
         sync: false
+      - key: IBON_ALLOWED_GROUP_IDS
+        sync: false
+      - key: IBON_FV
+        sync: false
+      - key: IBON_MAX_FILE_BYTES
+        sync: false
       # Fallback only if DATABASE_URL is unset (ephemeral on Free):
       - key: DATABASE_PATH
         value: /tmp/shifts.db
