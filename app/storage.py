@@ -114,6 +114,8 @@ class ShiftStore:
                     """
                 )
             self._ensure_push_media(conn)
+            self._ensure_line_files(conn)
+            self._ensure_ibon_jobs(conn)
 
     def _ensure_push_media(self, conn: Any) -> None:
         """Temporary images for POST /api/push. Created on startup for both backends."""
@@ -143,6 +145,88 @@ class ShiftStore:
             """
             CREATE INDEX IF NOT EXISTS idx_push_media_expires_at
             ON push_media (expires_at)
+            """
+        )
+
+    def _ensure_line_files(self, conn: Any) -> None:
+        """Metadata for recent LINE file/image messages. File bytes are never stored."""
+        if self.backend == "postgres":
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS line_files (
+                    message_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    message_type TEXT NOT NULL,
+                    file_name TEXT,
+                    file_size INTEGER,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL
+                )
+                """
+            )
+        else:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS line_files (
+                    message_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    message_type TEXT NOT NULL,
+                    file_name TEXT,
+                    file_size INTEGER,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                )
+                """
+            )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_line_files_expires_at
+            ON line_files (expires_at)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_line_files_chat_id
+            ON line_files (chat_id)
+            """
+        )
+
+    def _ensure_ibon_jobs(self, conn: Any) -> None:
+        """Cached ibon pickup codes for 72-hour reprint deduplication."""
+        if self.backend == "postgres":
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ibon_jobs (
+                    quoted_message_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    pincode TEXT NOT NULL,
+                    deadline TEXT NOT NULL,
+                    media_token TEXT NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL
+                )
+                """
+            )
+        else:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ibon_jobs (
+                    quoted_message_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    pincode TEXT NOT NULL,
+                    deadline TEXT NOT NULL,
+                    media_token TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ibon_jobs_expires_at
+            ON ibon_jobs (expires_at)
             """
         )
 
@@ -413,6 +497,191 @@ class ShiftStore:
         if self._as_utc(record["expires_at"]) <= now:
             return None
         return str(record["content_type"]), self._as_bytes(record["data"])
+
+    def cleanup_expired_print_rows(self) -> None:
+        """Delete expired line_files and ibon_jobs rows."""
+        now = datetime.now(timezone.utc)
+        ph = self._ph()
+        stamp = self._media_timestamp(now)
+        with self._conn() as conn:
+            self._execute(
+                conn, f"DELETE FROM line_files WHERE expires_at <= {ph}", (stamp,)
+            )
+            self._execute(
+                conn, f"DELETE FROM ibon_jobs WHERE expires_at <= {ph}", (stamp,)
+            )
+
+    def save_line_file(
+        self,
+        message_id: str,
+        chat_id: str,
+        message_type: str,
+        *,
+        file_name: Optional[str] = None,
+        file_size: Optional[int] = None,
+        ttl_seconds: int = 7 * 24 * 3600,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=ttl_seconds)
+        ph = self._ph()
+        with self._conn() as conn:
+            self._execute(
+                conn,
+                f"DELETE FROM line_files WHERE expires_at <= {ph}",
+                (self._media_timestamp(now),),
+            )
+            self._execute(
+                conn,
+                f"""
+                INSERT INTO line_files (
+                    message_id, chat_id, message_type, file_name, file_size,
+                    created_at, expires_at
+                )
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                ON CONFLICT (message_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    message_type = excluded.message_type,
+                    file_name = excluded.file_name,
+                    file_size = excluded.file_size,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    message_id,
+                    chat_id,
+                    message_type,
+                    file_name,
+                    file_size,
+                    self._media_timestamp(now),
+                    self._media_timestamp(expires_at),
+                ),
+            )
+
+    def get_line_file(
+        self, message_id: str, chat_id: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        ph = self._ph()
+        now = datetime.now(timezone.utc)
+        with self._conn() as conn:
+            self._execute(
+                conn,
+                f"DELETE FROM line_files WHERE expires_at <= {ph}",
+                (self._media_timestamp(now),),
+            )
+            row = self._execute(
+                conn,
+                f"SELECT * FROM line_files WHERE message_id = {ph}",
+                (message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        if self._as_utc(record["expires_at"]) <= now:
+            return None
+        if chat_id is not None and str(record["chat_id"]) != chat_id:
+            return None
+        file_size = record.get("file_size")
+        return {
+            "message_id": str(record["message_id"]),
+            "chat_id": str(record["chat_id"]),
+            "message_type": str(record["message_type"]),
+            "file_name": record.get("file_name"),
+            "file_size": int(file_size) if file_size is not None else None,
+            "created_at": self._as_utc(record["created_at"]),
+            "expires_at": self._as_utc(record["expires_at"]),
+        }
+
+    def save_ibon_job(
+        self,
+        quoted_message_id: str,
+        chat_id: str,
+        file_name: str,
+        pincode: str,
+        deadline: str,
+        media_token: str,
+        *,
+        ttl_seconds: int = 72 * 3600,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=ttl_seconds)
+        ph = self._ph()
+        with self._conn() as conn:
+            self._execute(
+                conn,
+                f"DELETE FROM ibon_jobs WHERE expires_at <= {ph}",
+                (self._media_timestamp(now),),
+            )
+            self._execute(
+                conn,
+                f"""
+                INSERT INTO ibon_jobs (
+                    quoted_message_id, chat_id, file_name, pincode, deadline,
+                    media_token, expires_at, created_at
+                )
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                ON CONFLICT (quoted_message_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    file_name = excluded.file_name,
+                    pincode = excluded.pincode,
+                    deadline = excluded.deadline,
+                    media_token = excluded.media_token,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at
+                """,
+                (
+                    quoted_message_id,
+                    chat_id,
+                    file_name,
+                    pincode,
+                    deadline,
+                    media_token,
+                    self._media_timestamp(expires_at),
+                    self._media_timestamp(now),
+                ),
+            )
+
+    def get_ibon_job(self, quoted_message_id: str) -> Optional[dict[str, Any]]:
+        ph = self._ph()
+        now = datetime.now(timezone.utc)
+        with self._conn() as conn:
+            self._execute(
+                conn,
+                f"DELETE FROM ibon_jobs WHERE expires_at <= {ph}",
+                (self._media_timestamp(now),),
+            )
+            row = self._execute(
+                conn,
+                f"SELECT * FROM ibon_jobs WHERE quoted_message_id = {ph}",
+                (quoted_message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        if self._as_utc(record["expires_at"]) <= now:
+            return None
+        return {
+            "quoted_message_id": str(record["quoted_message_id"]),
+            "chat_id": str(record["chat_id"]),
+            "file_name": str(record["file_name"]),
+            "pincode": str(record["pincode"]),
+            "deadline": str(record["deadline"]),
+            "media_token": str(record["media_token"]),
+            "expires_at": self._as_utc(record["expires_at"]),
+            "created_at": self._as_utc(record["created_at"]),
+        }
+
+    def update_ibon_job_media_token(self, quoted_message_id: str, media_token: str) -> None:
+        ph = self._ph()
+        with self._conn() as conn:
+            self._execute(
+                conn,
+                f"""
+                UPDATE ibon_jobs
+                SET media_token = {ph}
+                WHERE quoted_message_id = {ph}
+                """,
+                (media_token, quoted_message_id),
+            )
 
     def ping(self) -> bool:
         """Return True if DB is reachable."""

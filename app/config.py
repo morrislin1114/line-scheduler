@@ -14,6 +14,8 @@ load_dotenv()
 TAIPEI_TZ = "Asia/Taipei"
 # Embedded push images stay fetchable for 7 days unless MEDIA_TTL_SECONDS is set.
 DEFAULT_MEDIA_TTL_SECONDS = 604800
+DEFAULT_IBON_FV = "4.2.6"
+DEFAULT_IBON_MAX_FILE_BYTES = 10 * 1024 * 1024
 
 
 def _csv_items(raw: str) -> tuple[str, ...]:
@@ -35,6 +37,14 @@ def _non_negative_int(raw: str, default: int) -> int:
     return value
 
 
+def _positive_int(raw: str, default: int) -> int:
+    """Parse a positive integer. Blank, invalid, or non-positive values use the default."""
+    value = _non_negative_int(raw, default)
+    if value <= 0:
+        return default
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     line_channel_secret: str
@@ -50,6 +60,10 @@ class Settings:
     # Empty means derive the public base URL from the incoming request.
     public_base_url: str = ""
     media_ttl_seconds: int = DEFAULT_MEDIA_TTL_SECONDS
+    # Empty means every group/room may use ibon printing.
+    ibon_allowed_group_ids: tuple[str, ...] = ()
+    ibon_fv: str = DEFAULT_IBON_FV
+    ibon_max_file_bytes: int = DEFAULT_IBON_MAX_FILE_BYTES
 
     @property
     def db_backend(self) -> str:
@@ -76,6 +90,12 @@ def get_settings() -> Settings:
         os.getenv("MEDIA_TTL_SECONDS", ""),
         DEFAULT_MEDIA_TTL_SECONDS,
     )
+    ibon_allowed_group_ids = _csv_items(os.getenv("IBON_ALLOWED_GROUP_IDS", ""))
+    ibon_fv = os.getenv("IBON_FV", "").strip() or DEFAULT_IBON_FV
+    ibon_max_file_bytes = _positive_int(
+        os.getenv("IBON_MAX_FILE_BYTES", ""),
+        DEFAULT_IBON_MAX_FILE_BYTES,
+    )
     return Settings(
         line_channel_secret=secret,
         line_channel_access_token=token,
@@ -88,4 +108,7 @@ def get_settings() -> Settings:
         push_allowed_to=push_allowed_to,
         public_base_url=public_base_url,
         media_ttl_seconds=media_ttl_seconds,
+        ibon_allowed_group_ids=ibon_allowed_group_ids,
+        ibon_fv=ibon_fv,
+        ibon_max_file_bytes=ibon_max_file_bytes,
     )

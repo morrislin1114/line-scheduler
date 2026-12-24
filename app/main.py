@@ -17,6 +17,8 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from app.assistant import Assistant, ask_reply
 from app.config import get_settings
 from app.formatter import format_group_id_reply
+from app.ibon_client import IbonClient
+from app.ibon_print import record_line_media, run_print_job
 from app.line_client import LineClient, LinePushError
 from app.models import Command, CommandType
 from app.parser import parse_message
@@ -121,7 +123,14 @@ def _install_log_redaction() -> None:
         ]
         target.addFilter(_SecretRedactionFilter())
 
-    for name in ("app.main", "app.line_client", "app.storage"):
+    for name in (
+        "app.main",
+        "app.line_client",
+        "app.storage",
+        "app.ibon_client",
+        "app.ibon_print",
+        "app.ibon_card",
+    ):
         _attach(logging.getLogger(name))
     root = logging.getLogger()
     for handler in root.handlers:
@@ -164,8 +173,9 @@ assistant = Assistant(
     model=settings.xai_model,
 )
 transcriber = Transcriber(api_key=settings.xai_api_key)
+ibon = IbonClient(fv=settings.ibon_fv)
 
-app = FastAPI(title="LINE Shift Scheduler", version="1.2.0")
+app = FastAPI(title="LINE Shift Scheduler", version="1.3.0")
 
 
 @app.get("/health")
@@ -577,9 +587,10 @@ async def webhook(
 
     events = payload.get("events") or []
     logger.info("Webhook events: %d", len(events))
+    public_base_url = _public_base_url(request)
     for event in events:
         try:
-            _handle_event(event)
+            _handle_event(event, public_base_url=public_base_url)
         except Exception:
             logger.exception("Failed to handle event: %s", event)
 
@@ -705,7 +716,43 @@ def _handle_audio(event: Dict[str, Any]) -> None:
     _start_audio(reply_token, message_id, user_id, group_id, room_id, source_type)
 
 
-def _handle_event(event: Dict[str, Any]) -> None:
+def _chat_ids(source: Dict[str, Any]) -> tuple[str, str, Optional[str], str]:
+    source_type = source.get("type") or ""
+    user_id = source.get("userId") or ""
+    if source_type == "group":
+        return source_type, source.get("groupId") or "", None, user_id
+    if source_type == "room":
+        room_id = source.get("roomId") or ""
+        return source_type, room_id, room_id, user_id
+    if source_type == "user":
+        return source_type, f"user:{user_id}", None, user_id
+    return source_type, "", None, user_id
+
+
+def _start_ibon_print(
+    reply_token: str,
+    chat_id: str,
+    quoted_message_id: Optional[str],
+    public_base_url: str,
+) -> None:
+    threading.Thread(
+        target=run_print_job,
+        kwargs={
+            "store": store,
+            "line": line,
+            "ibon": ibon,
+            "reply_token": reply_token,
+            "chat_id": chat_id,
+            "quoted_message_id": quoted_message_id,
+            "public_base_url": public_base_url,
+            "allowed_group_ids": settings.ibon_allowed_group_ids,
+            "max_file_bytes": settings.ibon_max_file_bytes,
+        },
+        daemon=True,
+    ).start()
+
+
+def _handle_event(event: Dict[str, Any], public_base_url: str = "") -> None:
     event_type = event.get("type")
     mode = event.get("mode")  # "active" can reply; "standby" has no usable reply
     logger.info(
@@ -728,14 +775,34 @@ def _handle_event(event: Dict[str, Any]) -> None:
     if message.get("type") == "audio":
         _handle_audio(event)
         return
+
+    source = event.get("source") or {}
+    source_type, chat_id, room_id, user_id = _chat_ids(source)
+    if message.get("type") in {"file", "image"}:
+        if source_type in {"group", "room"} and chat_id:
+            record_line_media(store, chat_id=chat_id, message=message)
+        return
     if message.get("type") != "text":
         return
 
     text = (message.get("text") or "").strip()
     reply_token = event.get("replyToken") or ""
-    source = event.get("source") or {}
-    source_type = source.get("type")
-    user_id = source.get("userId") or ""
+
+    if source_type in {"group", "room"} and text == "列印":
+        if not chat_id:
+            return
+        if not reply_token:
+            logger.error("Missing replyToken; cannot reply")
+            return
+        quoted = message.get("quotedMessageId")
+        quoted_message_id = str(quoted).strip() if quoted else None
+        _start_ibon_print(
+            reply_token,
+            chat_id,
+            quoted_message_id or None,
+            public_base_url,
+        )
+        return
 
     preview = text.replace("\n", "\\n")[:120]
     logger.info("Text from %s: %r", source_type, preview)
