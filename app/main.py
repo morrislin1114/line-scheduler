@@ -178,7 +178,7 @@ ibon = IbonClient(fv=settings.ibon_fv)
 app = FastAPI(title="LINE Shift Scheduler", version="1.3.0")
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health() -> Dict[str, Any]:
     db_ok = store.ping()
     return {
