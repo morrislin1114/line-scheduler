@@ -62,6 +62,7 @@
 - **可重複排班**（同人同時段可多筆，不擋衝突）
 - 非指令的文字不會回覆，避免洗版（印尼文聊天也不會自動翻）
 - 語音訊息會自動轉成文字，並標出發言的人
+- 群組、聊天室與 1對1 的近期訊息會暫存 7 天，可用 `GET /api/messages` 查詢
 - 時區：`Asia/Taipei`
 
 ### 中文／印尼文翻譯
@@ -168,6 +169,10 @@ DATABASE_PATH=./data/shifts.db
 # IBON_ALLOWED_GROUP_IDS=
 # IBON_FV=4.2.6
 # IBON_MAX_FILE_BYTES=10485760
+# 近期訊息保存秒數，預設 7 天（604800）；無效或非正數會回到預設：
+# MESSAGE_HISTORY_TTL_SECONDS=604800
+# 近期訊息白名單，與 PUSH_ALLOWED_TO 無關。沒設或空白則不記錄、查詢回 503：
+# MESSAGES_ALLOWED_TO=Cxxxxxxxx
 ```
 
 ### 2. 建立 LINE Messaging API Channel
@@ -218,6 +223,8 @@ https://<你的-ngrok-網域>/webhook
 | `IBON_ALLOWED_GROUP_IDS` | 選用。允許使用 ibon 列印的 groupId／roomId，逗號分隔。空白或未設定表示全部群組與聊天室都可用 |
 | `IBON_FV` | 選用。ibon 網頁版前端版本（GetEntry 的 `fV` 與 GetPincode 的 `FV`）。預設 `4.2.6` |
 | `IBON_MAX_FILE_BYTES` | 選用。ibon 列印單檔上限（bytes）。預設 `10485760`（10 MB） |
+| `MESSAGE_HISTORY_TTL_SECONDS` | 選用。近期訊息保存秒數。預設 `604800`（7 天）。空白、無效或非正數時回到預設 |
+| `MESSAGES_ALLOWED_TO` | 記錄與查詢近期訊息的 source_id 白名單，逗號分隔，與 `PUSH_ALLOWED_TO` 無關。沒設或空白時不寫入 `group_messages`，`GET /api/messages` 回 503 |
 
 認證擇一即可（金鑰用常數時間比較，錯誤或沒帶都回 **401**）：
 
@@ -292,6 +299,50 @@ curl -X POST https://你的網址/api/push \
 
 健康檢查的 `has_push_api_key` 為 `true` 或 `false`，用來確認 Render 是否已讀到金鑰，不會回傳金鑰本身。主動推播會計入 LINE 訊息則數。圖片也算一則。
 
+## 近期訊息查詢 API
+
+只有 `MESSAGES_ALLOWED_TO` 列出的 source_id 會寫入 `group_messages`。沒設或空白時 webhook **不會**記錄任何訊息。預設保留 7 天。文字存原文；圖片、檔案、貼圖、語音、影片、位置分別存成 `[圖片]`、`[檔案: 檔名]`、`[貼圖]`、`[語音]`、`[影片]`、`[位置]`。同一則 `message.id` 重送不會重複寫入。發訊者暱稱先看記憶體快取，沒有就先寫空字串，再於背景向 LINE 查詢並回填；查不到會做短時間負向快取，不會拖慢 webhook。
+
+`GET /api/messages` 使用與 `POST /api/push` 相同的金鑰：`Authorization: Bearer <PUSH_API_KEY>` 或 `X-API-Key`。沒設 `PUSH_API_KEY` 回 **503**，沒帶或帶錯金鑰回 **401**。沒設或空白 `MESSAGES_ALLOWED_TO` 也回 **503**。回應帶 `Cache-Control: no-store`。
+
+| 參數 | 說明 |
+|------|------|
+| `to` | 必填。groupId、roomId 或 userId。缺少或空白回 **400** |
+| `since` | 選填。ISO-8601（可帶 `Z`、時區偏移，或不帶時區並視為 UTC）或 Unix 秒數。只回傳 **嚴格晚於** 該時間的訊息。格式錯誤回 **400** |
+| `limit` | 選填。預設 `20`。非正整數回 **400**。大於 `100` 會降成 `100` |
+
+`to` 必須在 `MESSAGES_ALLOWED_TO` 內，否則回 **403**。不會改用 `PUSH_ALLOWED_TO`。
+
+回傳的 `messages` 是符合條件的**最新** `limit` 筆，再依時間由舊到新排列，方便語音依序唸出。`created_at` 為 UTC ISO-8601，含毫秒，結尾是 `Z`，例如 `2026-12-31T09:05:02.250Z`。把上一筆回傳的 `created_at` 原樣當作下一次的 `since`，不會重複拿到同一則。
+
+```bash
+curl "https://你的網址/api/messages?to=Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&limit=20" \
+  -H "Authorization: Bearer $PUSH_API_KEY"
+```
+
+成功時回 **200**：
+
+```json
+{
+  "ok": true,
+  "to": "Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "count": 1,
+  "messages": [
+    {
+      "id": 1,
+      "message_id": "1234567890",
+      "user_id": "Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "display_name": "柔柔",
+      "message_type": "text",
+      "text": "好，路上小心！",
+      "created_at": "2026-12-31T09:05:00.000Z"
+    }
+  ]
+}
+```
+
+沒有符合的訊息時，`count` 為 `0`，`messages` 為 `[]`。
+
 ## 部署到 Render（新手逐步）
 
 Repo 已在 GitHub：https://github.com/morrislin1114/line-scheduler
@@ -330,6 +381,8 @@ Repo 已在 GitHub：https://github.com/morrislin1114/line-scheduler
 | `XAI_API_KEY` | 翻譯用。到 [xAI Console](https://console.x.ai/) 建立 API key。沒設則翻譯不可用，排班不受影響 |
 | `PUSH_API_KEY` | 選用。`POST /api/push` 的金鑰。沒設則該端點回 503 |
 | `PUSH_ALLOWED_TO` | 選用。允許推播的 userId／groupId／roomId，逗號分隔。留空表示不限制 |
+| `MESSAGES_ALLOWED_TO` | 近期訊息白名單，逗號分隔。沒設或空白則不記錄訊息，`GET /api/messages` 回 503。與 `PUSH_ALLOWED_TO` 無關 |
+| `MESSAGE_HISTORY_TTL_SECONDS` | 選用。近期訊息保存秒數，預設 `604800`（7 天） |
 | `IBON_ALLOWED_GROUP_IDS` | 選用。允許 ibon 列印的 groupId／roomId，逗號分隔。空白表示全部群組／聊天室可用 |
 | `IBON_FV` | 選用。ibon 前端版本，預設 `4.2.6` |
 | `IBON_MAX_FILE_BYTES` | 選用。ibon 列印單檔上限 bytes，預設 `10485760`（10 MB） |
@@ -393,7 +446,7 @@ Render Free 的 Web 磁碟**不持久**（sleep／重啟常清檔）。班表應
 | Render 本機 SQLite | 設定簡單，但 Free 上**易掉資料** |
 | Render Free Postgres | 也可用，但整顆 DB 約 **建立後 30 天到期**（不是只刪舊資料） |
 
-程式只要讀環境變數 **`DATABASE_URL`**，**不用改 code、不用手動建表**（啟動時會自動建立 `shifts`、推播圖片用的 `push_media`，以及 ibon 列印用的 `line_files` 與 `ibon_jobs`）。
+程式只要讀環境變數 **`DATABASE_URL`**，**不用改 code、不用手動建表**（啟動時會自動建立 `shifts`、推播圖片用的 `push_media`、ibon 列印用的 `line_files` 與 `ibon_jobs`，以及近期訊息用的 `group_messages`）。
 
 ### 步驟 1：註冊 Neon 並建立專案
 
@@ -509,7 +562,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 |------|------|
 | Render 已設 `DATABASE_URL` 但 health 仍是 `sqlite` | Key 必須完全是 `DATABASE_URL`；改完要 **Save + Redeploy**；Logs 裡應有 `ShiftStore backend=postgres` |
 | `db_ok` 為 false | 重新從 Neon 複製 URI；確認密碼特殊字元完整；URL 需含 `sslmode=require` |
-| 會不會要手動建表？ | **不用**。App 啟動會建立 `shifts`、`push_media`、`line_files` 與 `ibon_jobs` |
+| 會不會要手動建表？ | **不用**。App 啟動會建立 `shifts`、`push_media`、`line_files`、`ibon_jobs` 與 `group_messages` |
 | Neon 免費會不會 30 天刪整庫？ | **不會像 Render Free Postgres 那樣 30 天到期砍庫**（仍受 Neon 免費方案用量限制，以官網為準） |
 | 連線字串洩漏了怎麼辦？ | 到 Neon 重設角色密碼 / 換連線密，並更新 Render 的 `DATABASE_URL` |
 | 舊的 SQLite 資料會自動搬到 Neon 嗎？ | **不會**。接上 Neon 後是新庫；需在群組重新輸入排班，或自行匯出匯入 |
@@ -530,11 +583,12 @@ pytest -q
 
 ```
 app/
-  main.py          # /webhook, /health, /api/push, /media
+  main.py          # /webhook, /health, /api/push, /api/messages, /media
   config.py
   parser.py        # 指令解析
   service.py       # 業務邏輯
   storage.py       # Postgres / SQLite
+  message_history.py  # 近期訊息摘要與查詢參數
   formatter.py     # 回覆格式
   line_client.py   # 簽章、reply、push、顯示名稱
   translator.py    # 中文↔印尼文（xAI）
@@ -556,3 +610,4 @@ tests/
 - 多群組資料以 `groupId` 隔離；1:1 聊天也可測（獨立空間）
 - 傳送「群組ID」（或 `群組id`／`groupid`／`group id`，大小寫與前後空白不拘）可取得目前聊天的 ID。群組回 groupId；多人聊天室會標明目前為聊天室並回 roomId；1對1 會說明非群組，並回覆原始 userId
 - 群組或聊天室對近期檔案／圖片回覆「列印」會上傳 ibon。中繼資料在 `line_files` 保留 7 天；取件編號在 `ibon_jobs` 保留 72 小時
+- 只有 `MESSAGES_ALLOWED_TO` 列出的 source_id 會寫入 `group_messages`，預設保留 7 天（`MESSAGE_HISTORY_TTL_SECONDS`）。沒設白名單則不記錄。`GET /api/messages` 可依 `to`／`since`／`limit` 查詢，認證方式與 `POST /api/push` 相同，且同樣要求該白名單
