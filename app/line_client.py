@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import threading
 import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
@@ -15,6 +16,9 @@ logger = logging.getLogger(__name__)
 
 LINE_API_BASE = "https://api.line.me/v2/bot"
 LINE_DATA_API_BASE = "https://api-data.line.me/v2/bot"
+PROFILE_LOOKUP_TIMEOUT_SECONDS = 2.5
+DISPLAY_NAME_CACHE_TTL_SECONDS = 3600
+DISPLAY_NAME_CACHE_MAX_SIZE = 1024
 
 
 class LinePushError(Exception):
@@ -41,6 +45,8 @@ class LineClient:
     def __init__(self, channel_secret: str, channel_access_token: str) -> None:
         self.channel_secret = channel_secret
         self.channel_access_token = channel_access_token
+        self._display_name_cache: Dict[tuple[str, str], tuple[float, str]] = {}
+        self._display_name_lock = threading.Lock()
 
     def verify_signature(self, body: bytes, signature: str) -> bool:
         if not self.channel_secret or not signature:
@@ -209,6 +215,84 @@ class LineClient:
 
         suffix = user_id[-4:] if user_id else "????"
         return f"User-{suffix}"
+
+    def _cached_display_name(self, source_id: str, user_id: str) -> Optional[str]:
+        key = (source_id, user_id)
+        now = time.monotonic()
+        with self._display_name_lock:
+            cached = self._display_name_cache.get(key)
+            if cached is None:
+                return None
+            expires_at, name = cached
+            if expires_at <= now:
+                self._display_name_cache.pop(key, None)
+                return None
+            return name
+
+    def _store_display_name(self, source_id: str, user_id: str, name: str) -> None:
+        key = (source_id, user_id)
+        expires_at = time.monotonic() + DISPLAY_NAME_CACHE_TTL_SECONDS
+        with self._display_name_lock:
+            if (
+                key not in self._display_name_cache
+                and len(self._display_name_cache) >= DISPLAY_NAME_CACHE_MAX_SIZE
+            ):
+                oldest = min(
+                    self._display_name_cache.items(),
+                    key=lambda item: item[1][0],
+                )[0]
+                self._display_name_cache.pop(oldest, None)
+            self._display_name_cache[key] = (expires_at, name)
+
+    def lookup_display_name(
+        self,
+        user_id: str,
+        *,
+        source_type: str,
+        source_id: str,
+        timeout: float = PROFILE_LOOKUP_TIMEOUT_SECONDS,
+    ) -> str:
+        """Best-effort sender nickname for message history.
+
+        Returns "" when the token is missing, the profile call fails, times
+        out, or returns a non-200. Never raises.
+        """
+        if not user_id or not source_id or not self.channel_access_token:
+            return ""
+        cached = self._cached_display_name(source_id, user_id)
+        if cached is not None:
+            return cached
+
+        if source_type == "group":
+            url = f"{LINE_API_BASE}/group/{source_id}/member/{user_id}"
+        elif source_type == "room":
+            url = f"{LINE_API_BASE}/room/{source_id}/member/{user_id}"
+        else:
+            url = f"{LINE_API_BASE}/profile/{user_id}"
+
+        name = ""
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(url, headers=self._headers())
+                if resp.status_code == 200:
+                    data: Dict[str, Any] = resp.json()
+                    name = (data.get("displayName") or "").strip()
+                else:
+                    logger.warning(
+                        "history profile lookup failed: %s %s",
+                        resp.status_code,
+                        self._redact(resp.text)[:300],
+                    )
+        except Exception as exc:
+            logger.warning(
+                "history profile lookup error: %s",
+                self._redact(f"{type(exc).__name__}: {exc}"),
+            )
+            name = ""
+
+        if name:
+            self._store_display_name(source_id, user_id, name)
+        return name
 
     def get_message_content(self, message_id: str) -> bytes:
         """Download a message file (voice notes are audio/mp4)."""

@@ -18,6 +18,10 @@ services:
         sync: false
       - key: PUSH_ALLOWED_TO
         sync: false
+      - key: MESSAGES_ALLOWED_TO
+        sync: false
+      - key: MESSAGE_HISTORY_TTL_SECONDS
+        sync: false
       - key: IBON_ALLOWED_GROUP_IDS
         sync: false
       - key: IBON_FV

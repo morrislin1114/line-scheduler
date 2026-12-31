@@ -29,6 +29,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     importlib.reload(config_mod)
     importlib.reload(storage_mod)
     importlib.reload(main_mod)
+    main_mod.line.lookup_display_name = lambda *args, **kwargs: ""
 
     return TestClient(main_mod.app), main_mod
 

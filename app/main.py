@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import threading
+from datetime import datetime
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
@@ -20,6 +21,15 @@ from app.formatter import format_group_id_reply
 from app.ibon_client import IbonClient
 from app.ibon_print import record_line_media, run_print_job
 from app.line_client import LineClient, LinePushError
+from app.message_history import (
+    event_created_at,
+    isoformat_utc_z,
+    normalize_message_id,
+    parse_limit,
+    parse_since,
+    source_identity,
+    summarize_message,
+)
 from app.models import Command, CommandType
 from app.parser import parse_message
 from app.service import ScheduleService
@@ -130,6 +140,7 @@ def _install_log_redaction() -> None:
         "app.ibon_client",
         "app.ibon_print",
         "app.ibon_card",
+        "app.message_history",
     ):
         _attach(logging.getLogger(name))
     root = logging.getLogger()
@@ -537,6 +548,81 @@ async def push_api(
     return {"ok": True, "to": to, "message_count": len(messages)}
 
 
+def _messages_allowlist() -> tuple[str, ...]:
+    """MESSAGES_ALLOWED_TO if set, otherwise PUSH_ALLOWED_TO."""
+    if settings.messages_allowed_to:
+        return settings.messages_allowed_to
+    return settings.push_allowed_to
+
+
+def _parse_messages_query(request: Request) -> tuple[str, Optional[datetime], int]:
+    raw_to = request.query_params.get("to")
+    if raw_to is None or not str(raw_to).strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Query parameter 'to' is required",
+        )
+    to = str(raw_to).strip()
+
+    since = None
+    if "since" in request.query_params:
+        raw_since = request.query_params.get("since") or ""
+        try:
+            since = parse_since(raw_since)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Query parameter 'since' must be an ISO-8601 timestamp or Unix epoch seconds",
+            ) from None
+
+    raw_limit = request.query_params.get("limit") if "limit" in request.query_params else None
+    try:
+        limit = parse_limit(raw_limit)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Query parameter 'limit' must be a positive integer",
+        ) from None
+    return to, since, limit
+
+
+@app.get("/api/messages")
+def messages_api(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> Dict[str, Any]:
+    if not settings.push_api_key:
+        raise HTTPException(status_code=503, detail="Push API is not configured")
+    if not _push_authorized(authorization, x_api_key):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    to, since, limit = _parse_messages_query(request)
+    allowed = _messages_allowlist()
+    if allowed and to not in allowed:
+        raise HTTPException(status_code=403, detail="Recipient is not allowed")
+
+    rows = store.list_group_messages(
+        to,
+        since=since,
+        limit=limit,
+        ttl_seconds=settings.message_history_ttl_seconds,
+    )
+    messages = [
+        {
+            "id": row["id"],
+            "message_id": row["message_id"],
+            "user_id": row["user_id"],
+            "display_name": row["display_name"],
+            "message_type": row["message_type"],
+            "text": row["text"],
+            "created_at": isoformat_utc_z(row["created_at"]),
+        }
+        for row in rows
+    ]
+    return {"ok": True, "to": to, "count": len(messages), "messages": messages}
+
+
 def _media_response(filename: str) -> Response:
     match = _MEDIA_FILENAME_RE.fullmatch(filename)
     if match is None:
@@ -752,6 +838,40 @@ def _start_ibon_print(
     ).start()
 
 
+def _record_incoming_message(event: Dict[str, Any]) -> None:
+    """Best-effort persist of a webhook message. Failures never raise."""
+    try:
+        message = event.get("message") or {}
+        if not isinstance(message, dict):
+            return
+        source = event.get("source") or {}
+        if not isinstance(source, dict):
+            return
+        source_type, source_id, user_id = source_identity(source)
+        if source_type not in {"group", "room", "user"} or not source_id:
+            return
+        display_name = ""
+        if user_id:
+            display_name = line.lookup_display_name(
+                user_id,
+                source_type=source_type,
+                source_id=source_id,
+            )
+        store.save_group_message(
+            source_id=source_id,
+            source_type=source_type,
+            user_id=user_id,
+            display_name=display_name or "",
+            message_id=normalize_message_id(message.get("id")),
+            message_type=str(message.get("type") or "unknown"),
+            text=summarize_message(message),
+            created_at=event_created_at(event),
+            ttl_seconds=settings.message_history_ttl_seconds,
+        )
+    except Exception:
+        logger.exception("Failed to record group message")
+
+
 def _handle_event(event: Dict[str, Any], public_base_url: str = "") -> None:
     event_type = event.get("type")
     mode = event.get("mode")  # "active" can reply; "standby" has no usable reply
@@ -761,6 +881,9 @@ def _handle_event(event: Dict[str, Any], public_base_url: str = "") -> None:
         mode,
         (event.get("source") or {}).get("type"),
     )
+
+    if event_type == "message":
+        _record_incoming_message(event)
 
     if mode == "standby":
         logger.warning(

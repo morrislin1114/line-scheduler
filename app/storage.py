@@ -116,6 +116,7 @@ class ShiftStore:
             self._ensure_push_media(conn)
             self._ensure_line_files(conn)
             self._ensure_ibon_jobs(conn)
+            self._ensure_group_messages(conn)
 
     def _ensure_push_media(self, conn: Any) -> None:
         """Temporary images for POST /api/push. Created on startup for both backends."""
@@ -227,6 +228,47 @@ class ShiftStore:
             """
             CREATE INDEX IF NOT EXISTS idx_ibon_jobs_expires_at
             ON ibon_jobs (expires_at)
+            """
+        )
+
+    def _ensure_group_messages(self, conn: Any) -> None:
+        """Recent inbound LINE messages for GET /api/messages. TTL-cleaned."""
+        if self.backend == "postgres":
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    user_id TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    message_id TEXT UNIQUE,
+                    message_type TEXT NOT NULL,
+                    text TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMPTZ NOT NULL
+                )
+                """
+            )
+        else:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    user_id TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    message_id TEXT UNIQUE,
+                    message_type TEXT NOT NULL,
+                    text TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_group_messages_source_created
+            ON group_messages (source_id, created_at)
             """
         )
 
@@ -682,6 +724,123 @@ class ShiftStore:
                 """,
                 (media_token, quoted_message_id),
             )
+
+    def _purge_expired_group_messages(
+        self,
+        conn: Any,
+        *,
+        ttl_seconds: int,
+        now: Optional[datetime] = None,
+    ) -> datetime:
+        moment = now or datetime.now(timezone.utc)
+        cutoff = moment - timedelta(seconds=ttl_seconds)
+        ph = self._ph()
+        self._execute(
+            conn,
+            f"DELETE FROM group_messages WHERE created_at < {ph}",
+            (self._media_timestamp(cutoff),),
+        )
+        return cutoff
+
+    def save_group_message(
+        self,
+        *,
+        source_id: str,
+        source_type: str,
+        user_id: str = "",
+        display_name: str = "",
+        message_id: Optional[str] = None,
+        message_type: str,
+        text: str = "",
+        created_at: Optional[datetime] = None,
+        ttl_seconds: int = 7 * 24 * 3600,
+    ) -> None:
+        """Insert one inbound message. Duplicate message_id is ignored."""
+        now = datetime.now(timezone.utc)
+        stamp = created_at or now
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        else:
+            stamp = stamp.astimezone(timezone.utc)
+        stored_id = (message_id or "").strip() or None
+        ph = self._ph()
+        with self._conn() as conn:
+            self._purge_expired_group_messages(
+                conn, ttl_seconds=ttl_seconds, now=now
+            )
+            self._execute(
+                conn,
+                f"""
+                INSERT INTO group_messages (
+                    source_id, source_type, user_id, display_name,
+                    message_id, message_type, text, created_at
+                )
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                ON CONFLICT (message_id) DO NOTHING
+                """,
+                (
+                    source_id,
+                    source_type,
+                    user_id or "",
+                    display_name or "",
+                    stored_id,
+                    message_type,
+                    text or "",
+                    self._media_timestamp(stamp),
+                ),
+            )
+
+    def list_group_messages(
+        self,
+        source_id: str,
+        *,
+        since: Optional[datetime] = None,
+        limit: int = 20,
+        ttl_seconds: int = 7 * 24 * 3600,
+    ) -> List[dict[str, Any]]:
+        """Latest ``limit`` live messages for source_id, oldest-to-newest."""
+        now = datetime.now(timezone.utc)
+        ph = self._ph()
+        clauses = [f"source_id = {ph}", f"created_at >= {ph}"]
+        with self._conn() as conn:
+            cutoff = self._purge_expired_group_messages(
+                conn, ttl_seconds=ttl_seconds, now=now
+            )
+            params: list[Any] = [source_id, self._media_timestamp(cutoff)]
+            if since is not None:
+                moment = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+                clauses.append(f"created_at > {ph}")
+                params.append(self._media_timestamp(moment.astimezone(timezone.utc)))
+            params.append(limit)
+            where = " AND ".join(clauses)
+            rows = self._execute(
+                conn,
+                f"""
+                SELECT id, message_id, user_id, display_name, message_type,
+                       text, created_at
+                FROM group_messages
+                WHERE {where}
+                ORDER BY created_at DESC, id DESC
+                LIMIT {ph}
+                """,
+                tuple(params),
+            ).fetchall()
+        messages: List[dict[str, Any]] = []
+        for row in reversed(list(rows)):
+            record = dict(row)
+            raw_id = record.get("message_id")
+            messages.append(
+                {
+                    "id": int(record["id"]),
+                    "message_id": str(raw_id) if raw_id else "",
+                    "user_id": str(record.get("user_id") or ""),
+                    "display_name": str(record.get("display_name") or ""),
+                    "message_type": str(record.get("message_type") or ""),
+                    "text": str(record.get("text") or ""),
+                    "created_at": self._as_utc(record["created_at"]),
+                }
+            )
+        return messages
 
     def ping(self) -> bool:
         """Return True if DB is reachable."""
