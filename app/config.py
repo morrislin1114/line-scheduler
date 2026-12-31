@@ -62,7 +62,7 @@ class Settings:
     public_base_url: str = ""
     media_ttl_seconds: int = DEFAULT_MEDIA_TTL_SECONDS
     message_history_ttl_seconds: int = DEFAULT_MESSAGE_HISTORY_TTL_SECONDS
-    # Empty means fall back to push_allowed_to for GET /api/messages.
+    # Empty means message history is disabled (fail-closed).
     messages_allowed_to: tuple[str, ...] = ()
     # Empty means every group/room may use ibon printing.
     ibon_allowed_group_ids: tuple[str, ...] = ()

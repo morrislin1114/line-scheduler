@@ -271,6 +271,12 @@ class ShiftStore:
             ON group_messages (source_id, created_at)
             """
         )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_group_messages_created_at
+            ON group_messages (created_at)
+            """
+        )
 
     def _row_to_shift(self, row: Any) -> Shift:
         if self.backend == "postgres":
@@ -754,21 +760,52 @@ class ShiftStore:
         text: str = "",
         created_at: Optional[datetime] = None,
         ttl_seconds: int = 7 * 24 * 3600,
-    ) -> None:
-        """Insert one inbound message. Duplicate message_id is ignored."""
+    ) -> Optional[int]:
+        """Insert one inbound message. Duplicate message_id is ignored.
+
+        Returns the new row id, or None when the insert was skipped.
+        """
         now = datetime.now(timezone.utc)
         stamp = created_at or now
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=timezone.utc)
         else:
             stamp = stamp.astimezone(timezone.utc)
+        stamp = stamp.replace(microsecond=(stamp.microsecond // 1000) * 1000)
         stored_id = (message_id or "").strip() or None
         ph = self._ph()
         with self._conn() as conn:
             self._purge_expired_group_messages(
                 conn, ttl_seconds=ttl_seconds, now=now
             )
-            self._execute(
+            if self.backend == "postgres":
+                row = self._execute(
+                    conn,
+                    f"""
+                    INSERT INTO group_messages (
+                        source_id, source_type, user_id, display_name,
+                        message_id, message_type, text, created_at
+                    )
+                    VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                    ON CONFLICT (message_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        source_id,
+                        source_type,
+                        user_id or "",
+                        display_name or "",
+                        stored_id,
+                        message_type,
+                        text or "",
+                        self._media_timestamp(stamp),
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
+                return int(dict(row)["id"])
+
+            cur = self._execute(
                 conn,
                 f"""
                 INSERT INTO group_messages (
@@ -788,6 +825,47 @@ class ShiftStore:
                     text or "",
                     self._media_timestamp(stamp),
                 ),
+            )
+            if cur.rowcount == 0:
+                return None
+            return int(cur.lastrowid)
+
+    def update_group_message_display_name(
+        self,
+        display_name: str,
+        *,
+        message_id: Optional[str] = None,
+        row_id: Optional[int] = None,
+    ) -> None:
+        """Backfill display_name when it is still empty."""
+        name = (display_name or "").strip()
+        if not name:
+            return
+        ph = self._ph()
+        with self._conn() as conn:
+            if message_id:
+                self._execute(
+                    conn,
+                    f"""
+                    UPDATE group_messages
+                    SET display_name = {ph}
+                    WHERE message_id = {ph}
+                      AND (display_name = '' OR display_name IS NULL)
+                    """,
+                    (name, message_id),
+                )
+                return
+            if row_id is None:
+                return
+            self._execute(
+                conn,
+                f"""
+                UPDATE group_messages
+                SET display_name = {ph}
+                WHERE id = {ph}
+                  AND (display_name = '' OR display_name IS NULL)
+                """,
+                (name, row_id),
             )
 
     def list_group_messages(
@@ -809,8 +887,10 @@ class ShiftStore:
             params: list[Any] = [source_id, self._media_timestamp(cutoff)]
             if since is not None:
                 moment = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+                moment = moment.astimezone(timezone.utc)
+                moment = moment.replace(microsecond=(moment.microsecond // 1000) * 1000)
                 clauses.append(f"created_at > {ph}")
-                params.append(self._media_timestamp(moment.astimezone(timezone.utc)))
+                params.append(self._media_timestamp(moment))
             params.append(limit)
             where = " AND ".join(clauses)
             rows = self._execute(

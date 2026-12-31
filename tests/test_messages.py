@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -40,7 +41,10 @@ def _load_app(
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("POSTGRES_URL", raising=False)
     if messages_allowed is None:
-        monkeypatch.delenv("MESSAGES_ALLOWED_TO", raising=False)
+        monkeypatch.setenv(
+            "MESSAGES_ALLOWED_TO",
+            f"{GROUP_ID},Rroom1,Uuser1,G1",
+        )
     else:
         monkeypatch.setenv("MESSAGES_ALLOWED_TO", messages_allowed)
     if history_ttl is None:
@@ -57,7 +61,12 @@ def _load_app(
     importlib.reload(main_mod)
     monkeypatch.setattr(
         main_mod.line,
-        "lookup_display_name",
+        "peek_cached_display_name",
+        lambda source_id, user_id: "柔柔" if user_id else "",
+    )
+    monkeypatch.setattr(
+        main_mod.line,
+        "fetch_display_name",
         lambda user_id, source_type="", source_id="", **kwargs: "柔柔" if user_id else "",
     )
     return TestClient(main_mod.app), main_mod
@@ -284,9 +293,45 @@ def test_profile_lookup_cache_and_graceful_degradation(monkeypatch):
         client.lookup_display_name("bad-user", source_type="group", source_id=GROUP_ID)
         == ""
     )
+    failed_calls = len(calls)
+    assert (
+        client.lookup_display_name("bad-user", source_type="group", source_id=GROUP_ID)
+        == ""
+    )
+    assert len(calls) == failed_calls
     assert LineClient("secret", "").lookup_display_name(
         "Uok", source_type="group", source_id=GROUP_ID
     ) == ""
+
+
+def test_profile_urls_are_percent_encoded(monkeypatch):
+    calls: list[str] = []
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"displayName": "A B"}
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url, headers=None):
+            calls.append(url)
+            return _Resp()
+
+    monkeypatch.setattr("app.line_client.httpx.Client", Client)
+    client = LineClient("secret", TOKEN)
+    client.lookup_display_name("U/1", source_type="group", source_id="C id")
+    assert calls == [f"{LINE_API_BASE}/group/C%20id/member/U%2F1"]
 
 
 def test_webhook_succeeds_when_profile_lookup_fails(monkeypatch, tmp_path):
@@ -296,7 +341,10 @@ def test_webhook_succeeds_when_profile_lookup_fails(monkeypatch, tmp_path):
     def boom(*args, **kwargs):
         raise RuntimeError("profile exploded")
 
-    monkeypatch.setattr(main_mod.line, "lookup_display_name", boom)
+    monkeypatch.setattr(
+        main_mod.line, "peek_cached_display_name", lambda *a, **k: None
+    )
+    monkeypatch.setattr(main_mod.line, "fetch_display_name", boom)
     response = client.post(
         "/webhook",
         json={
@@ -319,10 +367,9 @@ def test_webhook_records_empty_name_when_profile_returns_blank(monkeypatch, tmp_
     client, main_mod = _load_app(monkeypatch, tmp_path)
     monkeypatch.setattr(main_mod.line, "reply_text", lambda *a, **k: None)
     monkeypatch.setattr(
-        main_mod.line,
-        "lookup_display_name",
-        lambda *a, **k: "",
+        main_mod.line, "peek_cached_display_name", lambda *a, **k: None
     )
+    monkeypatch.setattr(main_mod.line, "fetch_display_name", lambda *a, **k: "")
     response = client.post(
         "/webhook",
         json={
@@ -336,8 +383,9 @@ def test_webhook_records_empty_name_when_profile_returns_blank(monkeypatch, tmp_
     )
     assert response.status_code == 200
     rows = _rows(main_mod)
-    assert rows[0]["display_name"] == ""
     assert rows[0]["text"] == "嗨"
+    # Background fetch may finish immediately in tests; empty stays empty.
+    assert rows[0]["display_name"] == ""
 
 
 def test_ttl_expired_rows_are_purged_and_never_returned(monkeypatch, tmp_path):
@@ -429,7 +477,8 @@ def test_messages_auth_accepts_bearer_and_x_api_key(monkeypatch, tmp_path):
         assert body["to"] == GROUP_ID
         assert body["count"] == 1
         assert body["messages"][0]["text"] == "好，路上小心！"
-        assert body["messages"][0]["created_at"] == "2026-12-31T09:05:00Z"
+        assert body["messages"][0]["created_at"] == "2026-12-31T09:05:00.000Z"
+        assert response.headers["cache-control"] == "no-store"
         assert body["messages"][0]["display_name"] == "柔柔"
 
 
@@ -453,25 +502,48 @@ def test_messages_allowlist_prefers_messages_allowed_to(monkeypatch, tmp_path):
     assert blocked.status_code == 403
 
 
-def test_messages_allowlist_falls_back_to_push_allowed_to(monkeypatch, tmp_path):
-    client, _ = _load_app(monkeypatch, tmp_path, push_allowed=GROUP_ID)
-    blocked = client.get("/api/messages", params={"to": "Cother"}, headers=_bearer())
-    assert blocked.status_code == 403
-    allowed = client.get("/api/messages", params={"to": GROUP_ID}, headers=_bearer())
-    assert allowed.status_code == 200
-    assert allowed.json() == {
-        "ok": True,
-        "to": GROUP_ID,
-        "count": 0,
-        "messages": [],
+def test_messages_allowlist_does_not_fall_back_to_push_allowed_to(monkeypatch, tmp_path):
+    client, _ = _load_app(
+        monkeypatch,
+        tmp_path,
+        push_allowed=GROUP_ID,
+        messages_allowed="",
+    )
+    response = client.get("/api/messages", params={"to": GROUP_ID}, headers=_bearer())
+    assert response.status_code == 503
+    assert "Message history is not configured" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_messages_unset_allowlist_is_503(monkeypatch, tmp_path):
+    client, _ = _load_app(monkeypatch, tmp_path, messages_allowed="")
+    response = client.get("/api/messages", params={"to": GROUP_ID}, headers=_bearer())
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_webhook_does_not_record_when_allowlist_unset_or_source_missing(
+    monkeypatch, tmp_path
+):
+    client, main_mod = _load_app(monkeypatch, tmp_path, messages_allowed="")
+    monkeypatch.setattr(main_mod.line, "reply_text", lambda *a, **k: None)
+    payload = {
+        "events": [
+            _event(
+                source={"type": "group", "groupId": GROUP_ID, "userId": "U1"},
+                message={"type": "text", "id": "no-allow", "text": "不該寫入"},
+            )
+        ]
     }
+    assert client.post("/webhook", json=payload).status_code == 200
+    assert _rows(main_mod) == []
 
-
-def test_messages_without_allowlist_permits_any_source(monkeypatch, tmp_path):
-    client, _ = _load_app(monkeypatch, tmp_path, push_allowed="", messages_allowed="")
-    response = client.get("/api/messages", params={"to": "Canyone"}, headers=_bearer())
-    assert response.status_code == 200
-    assert response.json()["count"] == 0
+    client, main_mod = _load_app(
+        monkeypatch, tmp_path, messages_allowed="Cother"
+    )
+    monkeypatch.setattr(main_mod.line, "reply_text", lambda *a, **k: None)
+    assert client.post("/webhook", json=payload).status_code == 200
+    assert _rows(main_mod) == []
 
 
 def test_messages_missing_to_is_400(monkeypatch, tmp_path):
@@ -605,9 +677,9 @@ def test_limit_returns_latest_n_sorted_oldest_to_newest(monkeypatch, tmp_path):
     assert body["count"] == 3
     assert [item["text"] for item in body["messages"]] == ["msg-2", "msg-3", "msg-4"]
     assert [item["created_at"] for item in body["messages"]] == [
-        "2026-12-31T08:02:00Z",
-        "2026-12-31T08:03:00Z",
-        "2026-12-31T08:04:00Z",
+        "2026-12-31T08:02:00.000Z",
+        "2026-12-31T08:03:00.000Z",
+        "2026-12-31T08:04:00.000Z",
     ]
 
 
@@ -637,6 +709,9 @@ def test_parse_since_and_limit_helpers():
     assert parse_since("2026-12-31T09:05:00Z") == datetime(
         2026, 12, 31, 9, 5, tzinfo=timezone.utc
     )
+    assert parse_since("2026-12-31T09:05:02.250Z") == datetime(
+        2026, 12, 31, 9, 5, 2, 250000, tzinfo=timezone.utc
+    )
     assert parse_limit(None) == 20
     assert parse_limit("100") == 100
     assert parse_limit("101") == 100
@@ -661,6 +736,9 @@ def test_postgres_group_messages_queries_use_percent_placeholders():
     class _Result:
         def fetchall(self):
             return []
+
+        def fetchone(self):
+            return {"id": 1}
 
     class _Conn:
         def execute(self, sql, params=()):
@@ -719,6 +797,7 @@ def test_postgres_and_sqlite_group_messages_schema_parity():
     assert "created_at TEXT NOT NULL" in sqlite_sql
     assert "message_id TEXT UNIQUE" in sqlite_sql
     assert "idx_group_messages_source_created" in sqlite_sql
+    assert "idx_group_messages_created_at" in sqlite_sql
     assert "TIMESTAMPTZ" not in sqlite_sql
     assert "BIGSERIAL" not in sqlite_sql
 
@@ -731,6 +810,7 @@ def test_postgres_and_sqlite_group_messages_schema_parity():
     assert "created_at TIMESTAMPTZ NOT NULL" in pg_sql
     assert "message_id TEXT UNIQUE" in pg_sql
     assert "idx_group_messages_source_created" in pg_sql
+    assert "idx_group_messages_created_at" in pg_sql
     assert "AUTOINCREMENT" not in pg_sql
     assert sqlite_store._ph() == "?"
     assert pg_store._ph() == "%s"
@@ -762,6 +842,78 @@ def test_sqlite_store_roundtrip_and_on_conflict(tmp_path: Path):
     assert len(rows) == 1
     assert rows[0]["text"] == "原文"
     assert rows[0]["created_at"] == datetime(2026, 12, 31, 9, 5, tzinfo=timezone.utc)
+
+
+def _wait_for_display_name(main_mod, expected: str, timeout: float = 2.0) -> str:
+    deadline = time.time() + timeout
+    name = ""
+    while time.time() < deadline:
+        rows = _rows(main_mod)
+        if rows:
+            name = rows[0]["display_name"]
+            if name == expected:
+                return name
+        time.sleep(0.02)
+    return name
+
+
+def test_slow_profile_lookup_does_not_block_webhook(monkeypatch, tmp_path):
+    client, main_mod = _load_app(monkeypatch, tmp_path)
+    monkeypatch.setattr(main_mod.line, "reply_text", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main_mod.line, "peek_cached_display_name", lambda *a, **k: None
+    )
+
+    def slow_fetch(*args, **kwargs):
+        time.sleep(1.5)
+        return "晚到的名字"
+
+    monkeypatch.setattr(main_mod.line, "fetch_display_name", slow_fetch)
+    started = time.monotonic()
+    response = client.post(
+        "/webhook",
+        json={
+            "events": [
+                _event(
+                    source={"type": "group", "groupId": GROUP_ID, "userId": "U1"},
+                    message={"type": "text", "id": "slow-1", "text": "先寫入"},
+                )
+            ]
+        },
+    )
+    elapsed = time.monotonic() - started
+    assert response.status_code == 200
+    assert elapsed < 1.0
+    rows = _rows(main_mod)
+    assert len(rows) == 1
+    assert rows[0]["text"] == "先寫入"
+    assert rows[0]["display_name"] == ""
+    assert _wait_for_display_name(main_mod, "晚到的名字") == "晚到的名字"
+
+
+def test_since_roundtrip_with_millisecond_created_at(monkeypatch, tmp_path):
+    client, main_mod = _load_app(monkeypatch, tmp_path)
+    stamp = datetime(2026, 12, 31, 9, 5, 2, 250000, tzinfo=timezone.utc)
+    main_mod.store.save_group_message(
+        source_id=GROUP_ID,
+        source_type="group",
+        message_id="ms-1",
+        message_type="text",
+        text="毫秒",
+        created_at=stamp,
+    )
+    first = client.get("/api/messages", params={"to": GROUP_ID}, headers=_bearer())
+    assert first.status_code == 200
+    created_at = first.json()["messages"][0]["created_at"]
+    assert created_at == "2026-12-31T09:05:02.250Z"
+    second = client.get(
+        "/api/messages",
+        params={"to": GROUP_ID, "since": created_at},
+        headers=_bearer(),
+    )
+    assert second.status_code == 200
+    assert second.json()["count"] == 0
+    assert second.json()["messages"] == []
 
 
 def test_existing_webhook_command_still_replies(monkeypatch, tmp_path):

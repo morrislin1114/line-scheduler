@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
@@ -185,8 +186,22 @@ assistant = Assistant(
 )
 transcriber = Transcriber(api_key=settings.xai_api_key)
 ibon = IbonClient(fv=settings.ibon_fv)
+_display_name_executor = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="display-name",
+)
+_display_name_inflight: set[tuple[str, str]] = set()
+_display_name_inflight_lock = threading.Lock()
 
 app = FastAPI(title="LINE Shift Scheduler", version="1.3.0")
+
+
+@app.middleware("http")
+async def _messages_no_store(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/api/messages":
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -549,10 +564,8 @@ async def push_api(
 
 
 def _messages_allowlist() -> tuple[str, ...]:
-    """MESSAGES_ALLOWED_TO if set, otherwise PUSH_ALLOWED_TO."""
-    if settings.messages_allowed_to:
-        return settings.messages_allowed_to
-    return settings.push_allowed_to
+    """Independent fail-closed allowlist for message history."""
+    return settings.messages_allowed_to
 
 
 def _parse_messages_query(request: Request) -> tuple[str, Optional[datetime], int]:
@@ -597,9 +610,15 @@ def messages_api(
     if not _push_authorized(authorization, x_api_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    to, since, limit = _parse_messages_query(request)
     allowed = _messages_allowlist()
-    if allowed and to not in allowed:
+    if not allowed:
+        raise HTTPException(
+            status_code=503,
+            detail="Message history is not configured",
+        )
+
+    to, since, limit = _parse_messages_query(request)
+    if to not in allowed:
         raise HTTPException(status_code=403, detail="Recipient is not allowed")
 
     rows = store.list_group_messages(
@@ -838,9 +857,63 @@ def _start_ibon_print(
     ).start()
 
 
+def _backfill_display_name(
+    *,
+    source_type: str,
+    source_id: str,
+    user_id: str,
+    message_id: Optional[str],
+    row_id: Optional[int],
+) -> None:
+    key = (source_id, user_id)
+    try:
+        name = line.fetch_display_name(
+            user_id,
+            source_type=source_type,
+            source_id=source_id,
+        )
+        if name:
+            store.update_group_message_display_name(
+                name,
+                message_id=message_id,
+                row_id=row_id,
+            )
+    except Exception:
+        logger.exception("Failed to backfill display name")
+    finally:
+        with _display_name_inflight_lock:
+            _display_name_inflight.discard(key)
+
+
+def _schedule_display_name_backfill(
+    *,
+    source_type: str,
+    source_id: str,
+    user_id: str,
+    message_id: Optional[str],
+    row_id: Optional[int],
+) -> None:
+    key = (source_id, user_id)
+    with _display_name_inflight_lock:
+        if key in _display_name_inflight:
+            return
+        _display_name_inflight.add(key)
+    _display_name_executor.submit(
+        _backfill_display_name,
+        source_type=source_type,
+        source_id=source_id,
+        user_id=user_id,
+        message_id=message_id,
+        row_id=row_id,
+    )
+
+
 def _record_incoming_message(event: Dict[str, Any]) -> None:
     """Best-effort persist of a webhook message. Failures never raise."""
     try:
+        allowed = settings.messages_allowed_to
+        if not allowed:
+            return
         message = event.get("message") or {}
         if not isinstance(message, dict):
             return
@@ -850,24 +923,36 @@ def _record_incoming_message(event: Dict[str, Any]) -> None:
         source_type, source_id, user_id = source_identity(source)
         if source_type not in {"group", "room", "user"} or not source_id:
             return
+        if source_id not in allowed:
+            return
         display_name = ""
+        cache_miss = False
         if user_id:
-            display_name = line.lookup_display_name(
-                user_id,
-                source_type=source_type,
-                source_id=source_id,
-            )
-        store.save_group_message(
+            cached = line.peek_cached_display_name(source_id, user_id)
+            if cached is None:
+                cache_miss = True
+            else:
+                display_name = cached
+        message_id = normalize_message_id(message.get("id"))
+        row_id = store.save_group_message(
             source_id=source_id,
             source_type=source_type,
             user_id=user_id,
             display_name=display_name or "",
-            message_id=normalize_message_id(message.get("id")),
+            message_id=message_id,
             message_type=str(message.get("type") or "unknown"),
             text=summarize_message(message),
             created_at=event_created_at(event),
             ttl_seconds=settings.message_history_ttl_seconds,
         )
+        if cache_miss and row_id is not None:
+            _schedule_display_name_backfill(
+                source_type=source_type,
+                source_id=source_id,
+                user_id=user_id,
+                message_id=message_id,
+                row_id=row_id,
+            )
     except Exception:
         logger.exception("Failed to record group message")
 

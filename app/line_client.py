@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
+from urllib.parse import quote
 
 import httpx
 
@@ -16,8 +17,9 @@ logger = logging.getLogger(__name__)
 
 LINE_API_BASE = "https://api.line.me/v2/bot"
 LINE_DATA_API_BASE = "https://api-data.line.me/v2/bot"
-PROFILE_LOOKUP_TIMEOUT_SECONDS = 2.5
+PROFILE_LOOKUP_TIMEOUT_SECONDS = 1.2
 DISPLAY_NAME_CACHE_TTL_SECONDS = 3600
+DISPLAY_NAME_NEGATIVE_CACHE_TTL_SECONDS = 300
 DISPLAY_NAME_CACHE_MAX_SIZE = 1024
 
 
@@ -186,12 +188,13 @@ class LineClient:
     ) -> str:
         """Fetch display name; fall back to short user id on failure."""
         url: Optional[str] = None
+        encoded_user = quote(user_id, safe="")
         if group_id:
-            url = f"{LINE_API_BASE}/group/{group_id}/member/{user_id}"
+            url = f"{LINE_API_BASE}/group/{quote(group_id, safe='')}/member/{encoded_user}"
         elif room_id:
-            url = f"{LINE_API_BASE}/room/{room_id}/member/{user_id}"
+            url = f"{LINE_API_BASE}/room/{quote(room_id, safe='')}/member/{encoded_user}"
         else:
-            url = f"{LINE_API_BASE}/profile/{user_id}"
+            url = f"{LINE_API_BASE}/profile/{encoded_user}"
 
         try:
             with httpx.Client(timeout=10.0) as client:
@@ -229,9 +232,16 @@ class LineClient:
                 return None
             return name
 
-    def _store_display_name(self, source_id: str, user_id: str, name: str) -> None:
+    def _store_display_name(
+        self,
+        source_id: str,
+        user_id: str,
+        name: str,
+        *,
+        ttl_seconds: float = DISPLAY_NAME_CACHE_TTL_SECONDS,
+    ) -> None:
         key = (source_id, user_id)
-        expires_at = time.monotonic() + DISPLAY_NAME_CACHE_TTL_SECONDS
+        expires_at = time.monotonic() + ttl_seconds
         with self._display_name_lock:
             if (
                 key not in self._display_name_cache
@@ -244,7 +254,24 @@ class LineClient:
                 self._display_name_cache.pop(oldest, None)
             self._display_name_cache[key] = (expires_at, name)
 
-    def lookup_display_name(
+    def peek_cached_display_name(self, source_id: str, user_id: str) -> Optional[str]:
+        """Return a cached nickname, "" for a negative hit, or None on miss."""
+        if not source_id or not user_id:
+            return ""
+        return self._cached_display_name(source_id, user_id)
+
+    def _history_profile_url(
+        self, user_id: str, *, source_type: str, source_id: str
+    ) -> str:
+        encoded_user = quote(user_id, safe="")
+        encoded_source = quote(source_id, safe="")
+        if source_type == "group":
+            return f"{LINE_API_BASE}/group/{encoded_source}/member/{encoded_user}"
+        if source_type == "room":
+            return f"{LINE_API_BASE}/room/{encoded_source}/member/{encoded_user}"
+        return f"{LINE_API_BASE}/profile/{encoded_user}"
+
+    def fetch_display_name(
         self,
         user_id: str,
         *,
@@ -252,24 +279,16 @@ class LineClient:
         source_id: str,
         timeout: float = PROFILE_LOOKUP_TIMEOUT_SECONDS,
     ) -> str:
-        """Best-effort sender nickname for message history.
+        """Call LINE Profile API and update positive or negative cache.
 
-        Returns "" when the token is missing, the profile call fails, times
-        out, or returns a non-200. Never raises.
+        Returns "" on missing token, failure, timeout, non-200, or empty name.
+        Never raises.
         """
         if not user_id or not source_id or not self.channel_access_token:
             return ""
-        cached = self._cached_display_name(source_id, user_id)
-        if cached is not None:
-            return cached
-
-        if source_type == "group":
-            url = f"{LINE_API_BASE}/group/{source_id}/member/{user_id}"
-        elif source_type == "room":
-            url = f"{LINE_API_BASE}/room/{source_id}/member/{user_id}"
-        else:
-            url = f"{LINE_API_BASE}/profile/{user_id}"
-
+        url = self._history_profile_url(
+            user_id, source_type=source_type, source_id=source_id
+        )
         name = ""
         try:
             with httpx.Client(timeout=timeout) as client:
@@ -292,7 +311,39 @@ class LineClient:
 
         if name:
             self._store_display_name(source_id, user_id, name)
+        else:
+            self._store_display_name(
+                source_id,
+                user_id,
+                "",
+                ttl_seconds=DISPLAY_NAME_NEGATIVE_CACHE_TTL_SECONDS,
+            )
         return name
+
+    def lookup_display_name(
+        self,
+        user_id: str,
+        *,
+        source_type: str,
+        source_id: str,
+        timeout: float = PROFILE_LOOKUP_TIMEOUT_SECONDS,
+    ) -> str:
+        """Best-effort sender nickname for message history.
+
+        Returns "" when the token is missing, the profile call fails, times
+        out, or returns a non-200. Never raises.
+        """
+        if not user_id or not source_id or not self.channel_access_token:
+            return ""
+        cached = self.peek_cached_display_name(source_id, user_id)
+        if cached is not None:
+            return cached
+        return self.fetch_display_name(
+            user_id,
+            source_type=source_type,
+            source_id=source_id,
+            timeout=timeout,
+        )
 
     def get_message_content(self, message_id: str) -> bytes:
         """Download a message file (voice notes are audio/mp4)."""

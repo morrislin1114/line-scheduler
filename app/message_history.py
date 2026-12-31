@@ -48,6 +48,13 @@ def summarize_message(message: Dict[str, Any]) -> str:
     return "[訊息]"
 
 
+def truncate_to_milliseconds(value: datetime) -> datetime:
+    """Drop sub-millisecond precision so storage, API output, and since agree."""
+    moment = value.astimezone(timezone.utc)
+    millis = moment.microsecond // 1000
+    return moment.replace(microsecond=millis * 1000)
+
+
 def event_created_at(event: Dict[str, Any]) -> datetime:
     """LINE event timestamp in UTC, or now if the webhook omitted it."""
     raw = event.get("timestamp")
@@ -57,10 +64,13 @@ def event_created_at(event: Dict[str, Any]) -> datetime:
         millis = 0
     if millis > 0:
         try:
-            return datetime.fromtimestamp(millis / 1000.0, tz=timezone.utc)
+            seconds, remainder = divmod(millis, 1000)
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(
+                microsecond=remainder * 1000
+            )
         except (OSError, OverflowError, ValueError):
             pass
-    return datetime.now(timezone.utc)
+    return truncate_to_milliseconds(datetime.now(timezone.utc))
 
 
 def normalize_message_id(raw: Any) -> Optional[str]:
@@ -72,9 +82,10 @@ def normalize_message_id(raw: Any) -> Optional[str]:
 
 
 def isoformat_utc_z(value: datetime) -> str:
-    """ISO-8601 UTC timestamp ending in Z, seconds precision."""
-    moment = value.astimezone(timezone.utc).replace(microsecond=0)
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    """ISO-8601 UTC timestamp ending in Z, millisecond precision."""
+    moment = truncate_to_milliseconds(value)
+    millis = moment.microsecond // 1000
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{millis:03d}Z"
 
 
 def parse_since(raw: str) -> datetime:
@@ -92,9 +103,10 @@ def parse_since(raw: str) -> datetime:
         epoch = None
     if epoch is not None:
         try:
-            return datetime.fromtimestamp(epoch, tz=timezone.utc)
+            parsed = datetime.fromtimestamp(epoch, tz=timezone.utc)
         except (OSError, OverflowError, ValueError) as exc:
             raise ValueError("invalid since") from exc
+        return truncate_to_milliseconds(parsed)
 
     iso = text
     if iso.endswith("Z") or iso.endswith("z"):
@@ -105,7 +117,7 @@ def parse_since(raw: str) -> datetime:
         raise ValueError("invalid since") from exc
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
+    return truncate_to_milliseconds(moment)
 
 
 def parse_limit(raw: Optional[str], *, default: int = 20, maximum: int = 100) -> int:

@@ -171,7 +171,7 @@ DATABASE_PATH=./data/shifts.db
 # IBON_MAX_FILE_BYTES=10485760
 # 近期訊息保存秒數，預設 7 天（604800）；無效或非正數會回到預設：
 # MESSAGE_HISTORY_TTL_SECONDS=604800
-# 查詢近期訊息的白名單。沒設則沿用 PUSH_ALLOWED_TO；兩者都沒設就不限制：
+# 近期訊息白名單，與 PUSH_ALLOWED_TO 無關。沒設或空白則不記錄、查詢回 503：
 # MESSAGES_ALLOWED_TO=Cxxxxxxxx
 ```
 
@@ -224,7 +224,7 @@ https://<你的-ngrok-網域>/webhook
 | `IBON_FV` | 選用。ibon 網頁版前端版本（GetEntry 的 `fV` 與 GetPincode 的 `FV`）。預設 `4.2.6` |
 | `IBON_MAX_FILE_BYTES` | 選用。ibon 列印單檔上限（bytes）。預設 `10485760`（10 MB） |
 | `MESSAGE_HISTORY_TTL_SECONDS` | 選用。近期訊息保存秒數。預設 `604800`（7 天）。空白、無效或非正數時回到預設 |
-| `MESSAGES_ALLOWED_TO` | 選用。`GET /api/messages` 允許查詢的 source_id，逗號分隔。沒設則沿用 `PUSH_ALLOWED_TO`；兩者都沒設表示不限制 |
+| `MESSAGES_ALLOWED_TO` | 記錄與查詢近期訊息的 source_id 白名單，逗號分隔，與 `PUSH_ALLOWED_TO` 無關。沒設或空白時不寫入 `group_messages`，`GET /api/messages` 回 503 |
 
 認證擇一即可（金鑰用常數時間比較，錯誤或沒帶都回 **401**）：
 
@@ -301,9 +301,9 @@ curl -X POST https://你的網址/api/push \
 
 ## 近期訊息查詢 API
 
-Webhook 收到 `message` 事件時（群組、多人聊天室、1對1），會把訊息寫進 `group_messages`，預設保留 7 天。文字存原文；圖片、檔案、貼圖、語音、影片、位置分別存成 `[圖片]`、`[檔案: 檔名]`、`[貼圖]`、`[語音]`、`[影片]`、`[位置]`。同一則 `message.id` 重送不會重複寫入。發訊者暱稱會盡力向 LINE 查詢並快取；查不到就存空字串，不會讓 webhook 失敗。
+只有 `MESSAGES_ALLOWED_TO` 列出的 source_id 會寫入 `group_messages`。沒設或空白時 webhook **不會**記錄任何訊息。預設保留 7 天。文字存原文；圖片、檔案、貼圖、語音、影片、位置分別存成 `[圖片]`、`[檔案: 檔名]`、`[貼圖]`、`[語音]`、`[影片]`、`[位置]`。同一則 `message.id` 重送不會重複寫入。發訊者暱稱先看記憶體快取，沒有就先寫空字串，再於背景向 LINE 查詢並回填；查不到會做短時間負向快取，不會拖慢 webhook。
 
-`GET /api/messages` 使用與 `POST /api/push` 相同的金鑰：`Authorization: Bearer <PUSH_API_KEY>` 或 `X-API-Key`。沒設 `PUSH_API_KEY` 回 **503**，沒帶或帶錯金鑰回 **401**。
+`GET /api/messages` 使用與 `POST /api/push` 相同的金鑰：`Authorization: Bearer <PUSH_API_KEY>` 或 `X-API-Key`。沒設 `PUSH_API_KEY` 回 **503**，沒帶或帶錯金鑰回 **401**。沒設或空白 `MESSAGES_ALLOWED_TO` 也回 **503**。回應帶 `Cache-Control: no-store`。
 
 | 參數 | 說明 |
 |------|------|
@@ -311,9 +311,9 @@ Webhook 收到 `message` 事件時（群組、多人聊天室、1對1），會�
 | `since` | 選填。ISO-8601（可帶 `Z`、時區偏移，或不帶時區並視為 UTC）或 Unix 秒數。只回傳 **嚴格晚於** 該時間的訊息。格式錯誤回 **400** |
 | `limit` | 選填。預設 `20`。非正整數回 **400**。大於 `100` 會降成 `100` |
 
-若有設 `MESSAGES_ALLOWED_TO`，`to` 必須在名單內；沒設則沿用 `PUSH_ALLOWED_TO`；兩者都沒設就可以查任何已有紀錄的 source_id。不在白名單回 **403**。
+`to` 必須在 `MESSAGES_ALLOWED_TO` 內，否則回 **403**。不會改用 `PUSH_ALLOWED_TO`。
 
-回傳的 `messages` 是符合條件的**最新** `limit` 筆，再依時間由舊到新排列，方便語音依序唸出。`created_at` 為 UTC ISO-8601，結尾是 `Z`。
+回傳的 `messages` 是符合條件的**最新** `limit` 筆，再依時間由舊到新排列，方便語音依序唸出。`created_at` 為 UTC ISO-8601，含毫秒，結尾是 `Z`，例如 `2026-12-31T09:05:02.250Z`。把上一筆回傳的 `created_at` 原樣當作下一次的 `since`，不會重複拿到同一則。
 
 ```bash
 curl "https://你的網址/api/messages?to=Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&limit=20" \
@@ -335,7 +335,7 @@ curl "https://你的網址/api/messages?to=Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&lim
       "display_name": "柔柔",
       "message_type": "text",
       "text": "好，路上小心！",
-      "created_at": "2026-12-31T09:05:00Z"
+      "created_at": "2026-12-31T09:05:00.000Z"
     }
   ]
 }
@@ -381,7 +381,7 @@ Repo 已在 GitHub：https://github.com/morrislin1114/line-scheduler
 | `XAI_API_KEY` | 翻譯用。到 [xAI Console](https://console.x.ai/) 建立 API key。沒設則翻譯不可用，排班不受影響 |
 | `PUSH_API_KEY` | 選用。`POST /api/push` 的金鑰。沒設則該端點回 503 |
 | `PUSH_ALLOWED_TO` | 選用。允許推播的 userId／groupId／roomId，逗號分隔。留空表示不限制 |
-| `MESSAGES_ALLOWED_TO` | 選用。允許 `GET /api/messages` 查詢的 source_id，逗號分隔。沒設則沿用 `PUSH_ALLOWED_TO` |
+| `MESSAGES_ALLOWED_TO` | 近期訊息白名單，逗號分隔。沒設或空白則不記錄訊息，`GET /api/messages` 回 503。與 `PUSH_ALLOWED_TO` 無關 |
 | `MESSAGE_HISTORY_TTL_SECONDS` | 選用。近期訊息保存秒數，預設 `604800`（7 天） |
 | `IBON_ALLOWED_GROUP_IDS` | 選用。允許 ibon 列印的 groupId／roomId，逗號分隔。空白表示全部群組／聊天室可用 |
 | `IBON_FV` | 選用。ibon 前端版本，預設 `4.2.6` |
@@ -610,4 +610,4 @@ tests/
 - 多群組資料以 `groupId` 隔離；1:1 聊天也可測（獨立空間）
 - 傳送「群組ID」（或 `群組id`／`groupid`／`group id`，大小寫與前後空白不拘）可取得目前聊天的 ID。群組回 groupId；多人聊天室會標明目前為聊天室並回 roomId；1對1 會說明非群組，並回覆原始 userId
 - 群組或聊天室對近期檔案／圖片回覆「列印」會上傳 ibon。中繼資料在 `line_files` 保留 7 天；取件編號在 `ibon_jobs` 保留 72 小時
-- Webhook 收到的訊息會寫入 `group_messages`，預設保留 7 天（`MESSAGE_HISTORY_TTL_SECONDS`）。`GET /api/messages` 可依 `to`／`since`／`limit` 查詢，認證方式與 `POST /api/push` 相同
+- 只有 `MESSAGES_ALLOWED_TO` 列出的 source_id 會寫入 `group_messages`，預設保留 7 天（`MESSAGE_HISTORY_TTL_SECONDS`）。沒設白名單則不記錄。`GET /api/messages` 可依 `to`／`since`／`limit` 查詢，認證方式與 `POST /api/push` 相同，且同樣要求該白名單
